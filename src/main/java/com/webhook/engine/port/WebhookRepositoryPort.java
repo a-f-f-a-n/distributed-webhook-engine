@@ -41,6 +41,21 @@ public interface WebhookRepositoryPort {
 
     boolean transitionEventState(WebhookEvent expectedCurrent, WebhookEvent next);
 
+    default boolean transitionAndOutbox(
+            WebhookEvent expectedCurrent,
+            WebhookEvent next,
+            OutboxPort.Destination destination,
+            int delaySeconds,
+            OutboxPort outbox) {
+        if (!transitionEventState(expectedCurrent, next)) {
+            return false;
+        }
+        if (outbox != null) {
+            outbox.append(destination, delaySeconds, next);
+        }
+        return true;
+    }
+
     default boolean tryClaimForDelivery(
             String eventId,
             int expectedReplayGeneration,

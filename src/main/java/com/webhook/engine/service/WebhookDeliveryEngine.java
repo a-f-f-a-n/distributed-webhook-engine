@@ -195,8 +195,10 @@ public class WebhookDeliveryEngine {
                 }
             }
             WebhookEvent reset = dead.withReplay();
-            if (repository.transitionEventState(dead, reset)) {
-                publishToQueueOrOutbox(OutboxPort.Destination.MAIN, 0, reset);
+            if (repository.transitionAndOutbox(dead, reset, OutboxPort.Destination.MAIN, 0, outbox)) {
+                if (outbox == null) {
+                    queue.enqueue(reset);
+                }
                 replayed++;
             }
         }
@@ -277,8 +279,7 @@ public class WebhookDeliveryEngine {
         if (endpoint == null || !endpoint.enabled()) {
             String reason = endpoint == null ? "Endpoint not found" : "Endpoint disabled";
             WebhookEvent dead = current.withDeadLetter(current.attemptCount(), reason);
-            if (repository.transitionEventState(current, dead)) {
-                publishToQueueOrOutbox(OutboxPort.Destination.DLQ, 0, dead);
+            if (transitionWithOutbox(current, dead, OutboxPort.Destination.DLQ, 0)) {
                 dlqCounter.increment();
             }
             return DeliveryResult.deadLettered(0, reason);
@@ -288,8 +289,7 @@ public class WebhookDeliveryEngine {
         if (age.compareTo(Duration.ofHours(24)) >= 0) {
             String reason = "Max event age (24h) exceeded";
             WebhookEvent dead = current.withDeadLetter(current.attemptCount(), reason);
-            if (repository.transitionEventState(current, dead)) {
-                publishToQueueOrOutbox(OutboxPort.Destination.DLQ, 0, dead);
+            if (transitionWithOutbox(current, dead, OutboxPort.Destination.DLQ, 0)) {
                 dlqCounter.increment();
             }
             return DeliveryResult.deadLettered(0, reason);
@@ -304,9 +304,7 @@ public class WebhookDeliveryEngine {
             rateLimitedCounter.increment();
             Duration delay = Duration.ofSeconds(1);
             WebhookEvent rescheduled = current.withRetry(current.attemptCount(), now.plus(delay), "Rate limit exceeded");
-            if (repository.transitionEventState(current, rescheduled)) {
-                publishToQueueOrOutbox(OutboxPort.Destination.MAIN, (int) delay.toSeconds(), rescheduled);
-            }
+            transitionWithOutbox(current, rescheduled, OutboxPort.Destination.MAIN, (int) delay.toSeconds());
             return DeliveryResult.retryScheduled(429, "Rate limit exceeded");
         }
 
@@ -361,8 +359,7 @@ public class WebhookDeliveryEngine {
         failureCounter.increment();
         if (!isRetryableStatus(response.statusCode())) {
             WebhookEvent dead = current.withDeadLetter(nextAttemptNumber, "Permanent failure: " + error);
-            if (repository.transitionEventState(current, dead)) {
-                publishToQueueOrOutbox(OutboxPort.Destination.DLQ, 0, dead);
+            if (transitionWithOutbox(current, dead, OutboxPort.Destination.DLQ, 0)) {
                 dlqCounter.increment();
             }
             log.warn("Permanent HTTP {} for event {}; moved directly to DLQ", response.statusCode(), current.eventId());
@@ -384,8 +381,7 @@ public class WebhookDeliveryEngine {
         int nextAttemptCount = incrementAttempt ? event.attemptCount() + 1 : event.attemptCount();
         if (nextAttemptCount >= maxAttempts) {
             WebhookEvent dead = event.withDeadLetter(nextAttemptCount, error);
-            if (repository.transitionEventState(event, dead)) {
-                publishToQueueOrOutbox(OutboxPort.Destination.DLQ, 0, dead);
+            if (transitionWithOutbox(event, dead, OutboxPort.Destination.DLQ, 0)) {
                 dlqCounter.increment();
                 log.warn("Moved webhook event {} to DLQ after {} attempts: {}", event.eventId(), nextAttemptCount, error);
             }
@@ -395,11 +391,26 @@ public class WebhookDeliveryEngine {
         Duration delay = backoff.nextDelay(nextAttemptCount - 1 < 0 ? 0 : nextAttemptCount - 1);
         Instant nextAttemptAt = clock.instant().plus(delay);
         WebhookEvent retryEvent = event.withRetry(nextAttemptCount, nextAttemptAt, error);
-        if (repository.transitionEventState(event, retryEvent)) {
-            publishToQueueOrOutbox(OutboxPort.Destination.MAIN, (int) delay.toSeconds(), retryEvent);
+        if (transitionWithOutbox(event, retryEvent, OutboxPort.Destination.MAIN, (int) delay.toSeconds())) {
             log.info("Scheduled retry {} for webhook event {} in {} ms: {}", nextAttemptCount, event.eventId(), delay.toMillis(), error);
         }
         return DeliveryResult.retryScheduled(statusCode, error);
+    }
+
+    private boolean transitionWithOutbox(WebhookEvent current, WebhookEvent next, OutboxPort.Destination destination, int delaySeconds) {
+        if (!repository.transitionAndOutbox(current, next, destination, delaySeconds, outbox)) {
+            return false;
+        }
+        if (outbox == null) {
+            if (destination == OutboxPort.Destination.DLQ) {
+                queue.enqueueDeadLetter(next);
+            } else if (delaySeconds > 0) {
+                queue.enqueueDelayed(next, Duration.ofSeconds(delaySeconds));
+            } else {
+                queue.enqueue(next);
+            }
+        }
+        return true;
     }
 
     private void publishToQueueOrOutbox(OutboxPort.Destination destination, int delaySeconds, WebhookEvent event) {

@@ -150,6 +150,21 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
     }
 
     @Override
+    @Transactional
+    public boolean transitionAndOutbox(
+            WebhookEvent expectedCurrent,
+            WebhookEvent next,
+            Destination destination,
+            int delaySeconds,
+            OutboxPort outbox) {
+        if (!transitionEventState(expectedCurrent, next)) {
+            return false;
+        }
+        append(destination, delaySeconds, next);
+        return true;
+    }
+
+    @Override
     public boolean transitionEventState(WebhookEvent expectedCurrent, WebhookEvent next) {
         boolean isReplay = expectedCurrent.status() == DeliveryStatus.DEAD_LETTER
                 && next.status() == DeliveryStatus.PENDING
