@@ -10,6 +10,7 @@ import com.webhook.engine.port.IdempotencyStorePort;
 import com.webhook.engine.port.WebhookHttpClientPort;
 import com.webhook.engine.port.WebhookHttpClientPort.HttpResponse;
 import com.webhook.engine.port.WebhookQueuePort;
+import com.webhook.engine.port.WebhookQueuePort.QueueMessage;
 import com.webhook.engine.port.WebhookRepositoryPort;
 import com.webhook.engine.resilience.CircuitBreaker;
 import com.webhook.engine.resilience.DeficitRoundRobinScheduler;
@@ -31,6 +32,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 
 public class WebhookDeliveryEngine {
@@ -43,6 +45,8 @@ public class WebhookDeliveryEngine {
     public static final String HEADER_TIMESTAMP = "X-Webhook-Timestamp";
     private static final Duration IDEMPOTENCY_TTL = Duration.ofHours(24);
     private static final Duration ENDPOINT_CACHE_TTL = Duration.ofSeconds(30);
+    private static final int DEFAULT_MAX_IN_FLIGHT = 32;
+    private static final int DEFAULT_MAX_SCHEDULER_BACKLOG = 200;
 
     private final WebhookRepositoryPort repository;
     private final WebhookQueuePort queue;
@@ -51,8 +55,9 @@ public class WebhookDeliveryEngine {
     private final TokenBucketRateLimiter rateLimiter;
     private final CircuitBreaker circuitBreaker;
     private final ExponentialBackoffJitter backoff;
-    private final DeficitRoundRobinScheduler<WebhookEvent> scheduler;
+    private final DeficitRoundRobinScheduler<QueueMessage> scheduler;
     private final IdempotencyStorePort idempotencyStore;
+    private final Semaphore inFlightSemaphore;
     private final int maxAttempts;
     private final Clock clock;
     private final java.util.concurrent.ConcurrentMap<String, CachedEndpoint> endpointCache =
@@ -79,7 +84,7 @@ public class WebhookDeliveryEngine {
             Clock clock) {
         this(repository, queue, httpClient, hmacSigner, rateLimiter, circuitBreaker, backoff,
                 new DeficitRoundRobinScheduler<>(), new InMemoryIdempotencyStoreAdapter(clock),
-                new SimpleMeterRegistry(), maxAttempts, clock);
+                new SimpleMeterRegistry(), maxAttempts, DEFAULT_MAX_IN_FLIGHT, clock);
     }
 
     public WebhookDeliveryEngine(
@@ -90,10 +95,28 @@ public class WebhookDeliveryEngine {
             TokenBucketRateLimiter rateLimiter,
             CircuitBreaker circuitBreaker,
             ExponentialBackoffJitter backoff,
-            DeficitRoundRobinScheduler<WebhookEvent> scheduler,
+            DeficitRoundRobinScheduler<QueueMessage> scheduler,
             IdempotencyStorePort idempotencyStore,
             MeterRegistry meterRegistry,
             int maxAttempts,
+            Clock clock) {
+        this(repository, queue, httpClient, hmacSigner, rateLimiter, circuitBreaker, backoff,
+                scheduler, idempotencyStore, meterRegistry, maxAttempts, DEFAULT_MAX_IN_FLIGHT, clock);
+    }
+
+    public WebhookDeliveryEngine(
+            WebhookRepositoryPort repository,
+            WebhookQueuePort queue,
+            WebhookHttpClientPort httpClient,
+            HmacSigner hmacSigner,
+            TokenBucketRateLimiter rateLimiter,
+            CircuitBreaker circuitBreaker,
+            ExponentialBackoffJitter backoff,
+            DeficitRoundRobinScheduler<QueueMessage> scheduler,
+            IdempotencyStorePort idempotencyStore,
+            MeterRegistry meterRegistry,
+            int maxAttempts,
+            int maxInFlightDeliveries,
             Clock clock) {
         this.repository = Objects.requireNonNull(repository);
         this.queue = Objects.requireNonNull(queue);
@@ -107,6 +130,10 @@ public class WebhookDeliveryEngine {
         if (maxAttempts <= 0) {
             throw new IllegalArgumentException("maxAttempts must be > 0");
         }
+        if (maxInFlightDeliveries <= 0) {
+            throw new IllegalArgumentException("maxInFlightDeliveries must be > 0");
+        }
+        this.inFlightSemaphore = new Semaphore(maxInFlightDeliveries);
         this.maxAttempts = maxAttempts;
         this.clock = Objects.requireNonNull(clock);
 
@@ -165,20 +192,46 @@ public class WebhookDeliveryEngine {
 
     @Scheduled(fixedDelayString = "${webhook.engine.poll-interval-ms:200}")
     public void pollAndDeliver() {
-        List<WebhookEvent> polled = queue.poll(50);
-        for (WebhookEvent event : polled) {
-            String tenantKey = resolveEndpoint(event.endpointId())
-                    .map(WebhookEndpoint::tenantId)
-                    .orElse(event.endpointId());
-            scheduler.enqueue(tenantKey, event);
+        int availablePermits = inFlightSemaphore.availablePermits();
+        if (availablePermits <= 0) {
+            return;
         }
-        List<WebhookEvent> fairBatch = scheduler.pollBatch(10);
+        int pendingInScheduler = scheduler.pendingCount();
+        if (pendingInScheduler < DEFAULT_MAX_SCHEDULER_BACKLOG) {
+            int toPoll = Math.min(50, DEFAULT_MAX_SCHEDULER_BACKLOG - pendingInScheduler);
+            List<QueueMessage> polled = queue.poll(toPoll);
+            for (QueueMessage msg : polled) {
+                String tenantKey = resolveEndpoint(msg.event().endpointId())
+                        .map(WebhookEndpoint::tenantId)
+                        .orElse(msg.event().endpointId());
+                scheduler.enqueue(tenantKey, msg);
+            }
+        }
+        int batchLimit = Math.min(10, availablePermits);
+        List<QueueMessage> fairBatch = scheduler.pollBatch(batchLimit);
         if (fairBatch.isEmpty()) {
             return;
         }
         try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
-            for (WebhookEvent event : fairBatch) {
-                executor.submit(() -> deliver(event));
+            for (QueueMessage msg : fairBatch) {
+                if (!inFlightSemaphore.tryAcquire()) {
+                    String tenantKey = resolveEndpoint(msg.event().endpointId())
+                            .map(WebhookEndpoint::tenantId)
+                            .orElse(msg.event().endpointId());
+                    scheduler.enqueue(tenantKey, msg);
+                    continue;
+                }
+                executor.submit(() -> {
+                    try {
+                        deliver(msg.event());
+                        queue.acknowledge(msg.receiptHandle());
+                    } catch (RuntimeException ex) {
+                        log.error("Unexpected failure delivering event {}; leaving unacknowledged for recovery",
+                                msg.event().eventId(), ex);
+                    } finally {
+                        inFlightSemaphore.release();
+                    }
+                });
             }
         }
     }
@@ -249,8 +302,24 @@ public class WebhookDeliveryEngine {
         }
 
         failureCounter.increment();
+        if (!isRetryableStatus(response.statusCode())) {
+            WebhookEvent dead = event.withDeadLetter(nextAttemptNumber, "Permanent failure: " + error);
+            repository.saveEvent(dead);
+            queue.enqueueDeadLetter(dead);
+            dlqCounter.increment();
+            log.warn("Permanent HTTP {} for event {}; moved directly to DLQ", response.statusCode(), event.eventId());
+            return DeliveryResult.deadLettered(response.statusCode(), error);
+        }
+
         circuitBreaker.recordFailure(endpoint.id());
         return scheduleRetryOrDeadLetter(event, response.statusCode(), error, true);
+    }
+
+    static boolean isRetryableStatus(int statusCode) {
+        if (statusCode == 0 || statusCode == 408 || statusCode == 429) {
+            return true;
+        }
+        return statusCode >= 500 && statusCode < 600;
     }
 
     private DeliveryResult scheduleRetryOrDeadLetter(WebhookEvent event, int statusCode, String error, boolean incrementAttempt) {

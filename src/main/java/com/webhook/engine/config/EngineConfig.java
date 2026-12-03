@@ -193,7 +193,7 @@ public class EngineConfig {
                 rateLimiter,
                 circuitBreaker,
                 backoff,
-                new DeficitRoundRobinScheduler<WebhookEvent>(),
+                new DeficitRoundRobinScheduler<WebhookQueuePort.QueueMessage>(),
                 idempotencyStore,
                 meterRegistry,
                 props.getEngine().getMaxAttempts(),

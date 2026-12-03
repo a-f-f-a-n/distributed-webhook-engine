@@ -70,7 +70,7 @@ class SqsWebhookQueueAdapterTest {
     }
 
     @Test
-    void pollsAndDeletesReceivedMessages() throws Exception {
+    void pollsWithoutDeletingUntilExplicitAcknowledge() throws Exception {
         WebhookEvent event = sampleEvent();
         String json = objectMapper.writeValueAsString(event);
 
@@ -79,16 +79,43 @@ class SqsWebhookQueueAdapterTest {
                         .messages(Message.builder().body(json).receiptHandle("rh-123").build())
                         .build());
 
-        List<WebhookEvent> polled = adapter.poll(5);
+        List<com.webhook.engine.port.WebhookQueuePort.QueueMessage> polled = adapter.poll(5);
 
         assertEquals(1, polled.size());
-        assertEquals(event.eventId(), polled.getFirst().eventId());
+        assertEquals(event.eventId(), polled.getFirst().event().eventId());
+        assertEquals("rh-123", polled.getFirst().receiptHandle());
 
+        // Not deleted until acknowledgeBatch is called
+        adapter.acknowledgeBatch(List.of("rh-123"));
         ArgumentCaptor<DeleteMessageBatchRequest> deleteCaptor =
                 ArgumentCaptor.forClass(DeleteMessageBatchRequest.class);
         verify(sqsClient).deleteMessageBatch(deleteCaptor.capture());
         assertEquals(1, deleteCaptor.getValue().entries().size());
         assertEquals("rh-123", deleteCaptor.getValue().entries().getFirst().receiptHandle());
+    }
+
+    @Test
+    void routesMalformedJsonToDlqWithoutBlockingValidMessages() throws Exception {
+        WebhookEvent validEvent = sampleEvent();
+        String validJson = objectMapper.writeValueAsString(validEvent);
+
+        when(sqsClient.receiveMessage(any(ReceiveMessageRequest.class)))
+                .thenReturn(ReceiveMessageResponse.builder()
+                        .messages(
+                                Message.builder().messageId("bad-1").body("{invalid-json").receiptHandle("rh-bad").build(),
+                                Message.builder().messageId("ok-1").body(validJson).receiptHandle("rh-ok").build()
+                        )
+                        .build());
+
+        List<com.webhook.engine.port.WebhookQueuePort.QueueMessage> polled = adapter.poll(5);
+
+        assertEquals(1, polled.size());
+        assertEquals(validEvent.eventId(), polled.getFirst().event().eventId());
+
+        ArgumentCaptor<DeleteMessageBatchRequest> deleteCaptor =
+                ArgumentCaptor.forClass(DeleteMessageBatchRequest.class);
+        verify(sqsClient).deleteMessageBatch(deleteCaptor.capture());
+        assertEquals("rh-bad", deleteCaptor.getValue().entries().getFirst().receiptHandle());
     }
 
     private WebhookEvent sampleEvent() {

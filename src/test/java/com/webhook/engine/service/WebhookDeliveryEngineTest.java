@@ -295,4 +295,48 @@ class WebhookDeliveryEngineTest {
         engine.deliver(event);
         assertEquals(2, lookups.get());
     }
+
+    @Test
+    void permanent4xxSkipsRetriesAndMovesDirectlyToDlq() {
+        WebhookHttpClientPort badRequestClient = (url, body, headers) -> new HttpResponse(400, "bad payload", null);
+        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
+                repository, queue, badRequestClient, signer, rateLimiter, circuitBreaker, backoff, 5, clock
+        );
+
+        WebhookEvent event = new WebhookEvent(
+                "evt-400", "ep-1", "order.created", "{}", Map.of(), 0,
+                DeliveryStatus.PENDING, clock.instant(), null, null
+        );
+        repository.saveEvent(event);
+
+        DeliveryResult result = engine.deliver(event);
+        assertFalse(result.delivered());
+        assertEquals(DeliveryStatus.DEAD_LETTER, result.resultingStatus());
+        assertEquals(1, queue.deadLetters().size());
+    }
+
+    @Test
+    void leavesMessageUnacknowledgedOnUnexpectedErrorForVisibilityRecovery() {
+        InMemoryWebhookQueueAdapter leaseQueue = new InMemoryWebhookQueueAdapter(clock, Duration.ofSeconds(30));
+        WebhookHttpClientPort crashingClient = (url, body, headers) -> {
+            throw new RuntimeException("simulated worker crash");
+        };
+        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
+                repository, leaseQueue, crashingClient, signer, rateLimiter, circuitBreaker, backoff, 3, clock
+        );
+
+        WebhookEvent event = new WebhookEvent(
+                "evt-crash", "ep-1", "ping", "{}", Map.of(), 0,
+                DeliveryStatus.PENDING, clock.instant(), null, null
+        );
+        engine.submit(event);
+        engine.pollAndDeliver();
+
+        // Message was NOT acknowledged because delivery threw -> still in-flight
+        assertEquals(1, leaseQueue.inFlightCount());
+
+        // After visibility timeout expires, message is recoverable again
+        clock.advance(Duration.ofSeconds(31));
+        assertEquals(1, leaseQueue.poll(10).size());
+    }
 }
