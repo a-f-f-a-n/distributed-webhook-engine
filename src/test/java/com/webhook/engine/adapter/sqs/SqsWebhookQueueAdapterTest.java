@@ -8,7 +8,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import software.amazon.awssdk.services.sqs.SqsClient;
-import software.amazon.awssdk.services.sqs.model.DeleteMessageRequest;
+import software.amazon.awssdk.services.sqs.model.DeleteMessageBatchRequest;
 import software.amazon.awssdk.services.sqs.model.Message;
 import software.amazon.awssdk.services.sqs.model.ReceiveMessageRequest;
 import software.amazon.awssdk.services.sqs.model.ReceiveMessageResponse;
@@ -84,9 +84,11 @@ class SqsWebhookQueueAdapterTest {
         assertEquals(1, polled.size());
         assertEquals(event.eventId(), polled.getFirst().eventId());
 
-        ArgumentCaptor<DeleteMessageRequest> deleteCaptor = ArgumentCaptor.forClass(DeleteMessageRequest.class);
-        verify(sqsClient).deleteMessage(deleteCaptor.capture());
-        assertEquals("rh-123", deleteCaptor.getValue().receiptHandle());
+        ArgumentCaptor<DeleteMessageBatchRequest> deleteCaptor =
+                ArgumentCaptor.forClass(DeleteMessageBatchRequest.class);
+        verify(sqsClient).deleteMessageBatch(deleteCaptor.capture());
+        assertEquals(1, deleteCaptor.getValue().entries().size());
+        assertEquals("rh-123", deleteCaptor.getValue().entries().getFirst().receiptHandle());
     }
 
     private WebhookEvent sampleEvent() {

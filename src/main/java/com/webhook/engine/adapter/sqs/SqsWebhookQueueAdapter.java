@@ -5,7 +5,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.webhook.engine.domain.WebhookEvent;
 import com.webhook.engine.port.WebhookQueuePort;
 import software.amazon.awssdk.services.sqs.SqsClient;
-import software.amazon.awssdk.services.sqs.model.DeleteMessageRequest;
+import software.amazon.awssdk.services.sqs.model.DeleteMessageBatchRequest;
+import software.amazon.awssdk.services.sqs.model.DeleteMessageBatchRequestEntry;
 import software.amazon.awssdk.services.sqs.model.Message;
 import software.amazon.awssdk.services.sqs.model.ReceiveMessageRequest;
 import software.amazon.awssdk.services.sqs.model.SendMessageRequest;
@@ -57,14 +58,23 @@ public class SqsWebhookQueueAdapter implements WebhookQueuePort {
                 .build();
 
         List<Message> messages = sqsClient.receiveMessage(request).messages();
+        if (messages.isEmpty()) {
+            return List.of();
+        }
         List<WebhookEvent> events = new ArrayList<>(messages.size());
-        for (Message msg : messages) {
+        List<DeleteMessageBatchRequestEntry> deleteEntries = new ArrayList<>(messages.size());
+        for (int i = 0; i < messages.size(); i++) {
+            Message msg = messages.get(i);
             events.add(deserialize(msg.body()));
-            sqsClient.deleteMessage(DeleteMessageRequest.builder()
-                    .queueUrl(queueUrl)
+            deleteEntries.add(DeleteMessageBatchRequestEntry.builder()
+                    .id("msg-" + i)
                     .receiptHandle(msg.receiptHandle())
                     .build());
         }
+        sqsClient.deleteMessageBatch(DeleteMessageBatchRequest.builder()
+                .queueUrl(queueUrl)
+                .entries(deleteEntries)
+                .build());
         return events;
     }
 
