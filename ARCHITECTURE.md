@@ -1,85 +1,79 @@
-# Architecture & Design Trade-Offs
+# Architecture, Guarantees & Design Trade-Offs
 
 ## 1. System Overview
 
-`distributed-webhook-engine` is a fault-tolerant, multi-tenant webhook delivery system built on **Hexagonal Architecture (Ports & Adapters)**. The core orchestration engine (`WebhookDeliveryEngine`) is completely decoupled from transport, queueing, and persistence details so the exact same delivery pipeline runs in-memory for unit/integration tests or against **AWS SQS + DynamoDB + PostgreSQL** (via LocalStack or AWS).
+`distributed-webhook-engine` is a fault-tolerant, multi-tenant webhook delivery system built on **Hexagonal Architecture (Ports & Adapters)**. The core engine (`WebhookDeliveryEngine`) is decoupled from transport, queueing, and persistence so the same pipeline runs in-memory for unit tests or against **PostgreSQL (Flyway + Transactional Outbox) + AWS SQS + DynamoDB** (via LocalStack or AWS).
 
 ```text
-POST /api/v1/webhooks/dispatch (Idempotency-Key)
+POST /api/v1/webhooks/dispatch (X-Api-Key, Idempotency-Key)
         │
         ▼
-┌────────────────────────────┐     tryAcquire(ttl)     ┌─────────────────────────┐
-│    WebhookController       │ ──────────────────────► │  IdempotencyStorePort   │
-└────────────────────────────┘                         │ (DynamoDB / In-Memory)  │
-        │                                              └─────────────────────────┘
-        │ enqueue(event)
-        ▼
-┌────────────────────────────┐
-│     WebhookQueuePort       │ (SQS + DLQ / In-Memory DelayQueue)
-└────────────────────────────┘
+┌─────────────────────────────────┐
+│ ApiKeyAuthFilter                │ ──► Validates X-Api-Key, derives tenantId, enforces API rate limit
+└─────────────────────────────────┘
         │
-        │ poll(50)
         ▼
-┌─────────────────────────────────────────────────────────────────────────┐
-│                       WebhookDeliveryEngine                             │
-│                                                                         │
-│  1. DeficitRoundRobinScheduler ──► Fair multi-tenant batching (10/tick) │
-│  2. CircuitBreaker (RingBuffer) ─► Short-circuit unhealthy endpoints    │
-│  3. TokenBucketRateLimiter     ──► Per-endpoint RPS & burst protection  │
-│  4. HmacSigner (SHA-256)       ──► t=<epoch>,v1=<hex> + replay headers  │
-│  5. JavaHttpWebhookClient      ──► Non-blocking/bounded HTTP timeouts   │
-│  6. ExponentialBackoffJitter   ──► Delayed re-queue or DLQ on max tries │
-└─────────────────────────────────────────────────────────────────────────┘
-        │                                          │
-        ▼                                          ▼
-┌────────────────────────────┐         ┌──────────────────────────────────┐
-│   WebhookRepositoryPort    │         │      Target Customer Server      │
-│ (PostgreSQL / DynamoDB)    │         └──────────────────────────────────┘
-└────────────────────────────┘
+┌─────────────────────────────────┐     tryAcquire(tenant, key, SHA256(req))
+│ WebhookController               │ ──────────────────────────────────────────► IdempotencyStorePort
+└─────────────────────────────────┘                                             (ACQUIRED / REPLAY / CONFLICT)
+        │
+        ▼
+┌─────────────────────────────────┐     1. Save WebhookEvent + OutboxEntry
+│ OutboxPort + OutboxPublisher    │ ──► 2. Claim via FOR UPDATE SKIP LOCKED
+└─────────────────────────────────┘     3. Mark SENT only after SQS accepts
+        │
+        ▼
+┌─────────────────────────────────┐
+│ WebhookQueuePort (SQS / Lease)  │ ──► Polls with VisibilityTimeout; ack ONLY after durable outcome
+└─────────────────────────────────┘
+        │
+        ▼
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ WebhookDeliveryEngine (Bounded Semaphore + Java 21 Virtual Threads)         │
+│  1. DeficitRoundRobinScheduler ──► Fair multi-tenant batching               │
+│  2. CircuitBreaker (RingBuffer) ─► Sliding-window failure-rate protection   │
+│  3. TokenBucketRateLimiter     ──► Per-endpoint RPS & burst protection      │
+│  4. SecretEncryptor + HmacSigner ► Decrypt AES-256-GCM secret, sign payload │
+│  5. JavaHttpWebhookClient      ──► SSRF check, Redirect.NEVER, 16KB cap     │
+│  6. ExponentialBackoffJitter   ──► Retryable (5xx/429/408) vs Permanent 4xx │
+└─────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## 2. Core Algorithms & Complexity
+## 2. Delivery Guarantees & Failure Recovery
 
-| Component | Algorithm | Time Complexity | Space Complexity | Purpose |
-| :--- | :--- | :--- | :--- | :--- |
-| `SlidingWindowRingBuffer` | Fixed-size circular buffer | $O(1)$ per outcome | $O(W)$ per endpoint | Tracks failure rate over the last $W$ calls without allocation churn |
-| `DeficitRoundRobinScheduler` | Deficit Round Robin (DRR) | $O(1)$ amortized | $O(T + Q)$ | Prevents noisy-neighbor head-of-line blocking across tenants |
-| `TokenBucketRateLimiter` | Token Bucket (lazy refill) | $O(1)$ per check | $O(E)$ | Enforces per-endpoint burst capacity and sustained RPS |
-| `ExponentialBackoffJitter` | Full Jitter (`random(0, cap)`) | $O(1)$ | $O(1)$ | Spreads retry storms evenly to avoid thundering herds |
-| `HmacSigner` | HMAC-SHA256 + `MessageDigest.isEqual` | $O(L)$ payload length | $O(1)$ | Authenticates payloads and prevents timing/replay attacks |
-
----
-
-## 3. Key Design Decisions & Trade-Offs
-
-### A. At-Least-Once Delivery + Idempotency
-- **Decision**: Guarantee **at-least-once** delivery rather than attempting distributed two-phase commits (2PC).
-- **Ingestion Idempotency**: `Idempotency-Key` headers are claimed atomically via DynamoDB conditional `PutItem` (`attribute_not_exists(pk) OR expiresAt <= :now`), returning `409 Conflict` on duplicate submissions.
-- **Receiver Idempotency**: Every outbound webhook includes `X-Webhook-Event-Id` so downstream consumers can safely deduplicate retries.
-
-### B. SQS 900-Second `DelaySeconds` Cap
-- **Constraint**: AWS SQS limits per-message `DelaySeconds` to `900` seconds (15 minutes).
-- **Mitigation**: `SqsWebhookQueueAdapter` clamps `delaySeconds` to `[0, 900]`. For longer backoff schedules in production, a scheduled database poller (e.g., PostgreSQL `next_attempt_at` index) can re-enqueue events once their delay window approaches `< 15m`.
-
-### C. Local vs. Distributed Rate Limiting & Circuit Breaking
-- **Current Design**: `TokenBucketRateLimiter` and `CircuitBreaker` maintain per-endpoint state in local JVM memory (`ConcurrentHashMap`), synchronized per-bucket/per-circuit.
-- **Trade-Off**: Zero network latency on the hot delivery path, at the cost of per-node (rather than global) limits when horizontally scaled.
-- **Scaling Path**: Route `endpointId`s to specific worker instances using **Consistent Hashing** (so all events for an endpoint hit the same node's in-memory state), or back the token bucket with Redis Lua scripts for strict global limits.
-
-### D. Dual Persistence Strategy (PostgreSQL + DynamoDB)
-- **PostgreSQL (`PostgresWebhookRepositoryAdapter`)**: Ideal for relational queries (filtering `DEAD_LETTER` events for `POST /api/v1/dlq/replay`, ordered `DeliveryAttempt` audit history).
-- **DynamoDB (`DynamoDbIdempotencyStoreAdapter` / `DynamoDbWebhookRepositoryAdapter`)**: Ideal for high-throughput, low-latency conditional writes (`Idempotency-Key` deduplication with TTL).
+- **At-Least-Once Delivery (Not Exactly-Once HTTP)**:
+  - Queue messages are **never** deleted on `poll()`. `SqsWebhookQueueAdapter` uses `VisibilityTimeout` (30s) and only calls `acknowledge()` after `deliver()` durably records `DELIVERED`, `RETRY_SCHEDULED`, or `DEAD_LETTER`.
+  - If a worker crashes *after* receiving a 2xx HTTP response from the customer server but *before* persisting `DELIVERED`, SQS redelivers the message after visibility expiry. Receivers must deduplicate using `X-Webhook-Event-Id`.
+- **No Terminal-State Regression**:
+  - `WebhookRepositoryPort.transitionEventState(expected, next)` uses optimistic locking (`version = ? AND status NOT IN ('DELIVERED', 'DEAD_LETTER')`) in both PostgreSQL and DynamoDB so stale or duplicate messages cannot overwrite terminal states.
+- **Retry Classification**:
+  - **Retryable**: Network errors (`statusCode == 0`), `408`, `429`, and `5xx`.
+  - **Permanent**: Other `4xx` (`400`, `401`, `403`, `404`, `422`) bypass retries and transition directly to `DEAD_LETTER`.
 
 ---
 
-## 4. Failure Modes & Mitigations
+## 3. Security Controls & Limitations
 
-| Failure Scenario | System Behavior |
-| :--- | :--- |
-| **Target returns `5xx` or times out** | `CircuitBreaker` records failure in `SlidingWindowRingBuffer`; event is re-enqueued with full-jitter exponential backoff (`RETRY_SCHEDULED`). |
-| **Target stays down past failure-rate threshold** | Circuit trips `OPEN`; subsequent events skip HTTP calls and are rescheduled until `openDuration` elapses, then probed in `HALF_OPEN`. |
-| **Target exhausts `maxAttempts`** | Event is marked `DEAD_LETTER` and routed to SQS DLQ; operators can replay via `POST /api/v1/dlq/replay`. |
-| **Single tenant floods queue** | `DeficitRoundRobinScheduler` interleaves batches fairly across active tenants; `TokenBucketRateLimiter` throttles only the noisy endpoint. |
-| **Producer retries `POST /dispatch`** | `IdempotencyStorePort` rejects duplicate `Idempotency-Key` within 24h TTL (`409 Conflict`). |
+- **Authentication & Tenant Isolation**: `ApiKeyAuthFilter` authenticates `X-Api-Key`, derives `tenantId` server-side (ignoring client-supplied `tenantId`), and enforces ownership across all read, dispatch, attempt-history, and DLQ replay endpoints (`401` / `403`).
+- **Secret Protection**: Signing secrets are encrypted at rest with **AES-256-GCM** (`SecretEncryptor`) and omitted from API responses (`EndpointResponse`).
+- **SSRF Defense**: `UrlValidator` enforces `http`/`https`, blocks loopback, private (`10/8`, `172.16/12`, `192.168/16`, `fc00::/7`), link-local, and cloud metadata (`169.254.169.254`) IPs both at registration and pre-flight before HTTP `POST`, with `HttpClient.Redirect.NEVER`.
+  - *Limitation*: `webhook.security.allow-private-targets=true` is enabled only in `application-docker.yml` for local testing. In production, pair `UrlValidator` with network-level egress firewall rules to close TOCTOU DNS-rebinding windows.
+
+---
+
+## 4. Architecture Decision Records (ADRs)
+
+### ADR-1: Transactional Outbox (`FOR UPDATE SKIP LOCKED`) over Direct Dual-Write
+- **Decision**: Persist events and outbox records together in PostgreSQL (`V1__init.sql`), then publish asynchronously via `OutboxPublisher` using `FOR UPDATE SKIP LOCKED` leases.
+- **Why**: Direct dual-write (save DB -> enqueue SQS) can strand events if SQS is unreachable or the process crashes between writes.
+- **Trade-Off**: Adds ~100ms polling latency on ingestion, which is acceptable for async webhook delivery.
+
+### ADR-2: Deferred Queue Acknowledgement
+- **Decision**: Return `QueueMessage(receiptHandle, event)` from `poll()` and delete from SQS only after `deliver()` completes.
+- **Why**: Deleting immediately on `poll()` loses in-flight events if a worker crashes or is killed.
+
+### ADR-3: Bounded Virtual-Thread Concurrency + Process-Local Resilience State
+- **Decision**: Execute delivery batches concurrently on Java 21 virtual threads bounded by a `Semaphore(32)` and scheduler backlog cap (`200`).
+- **Limitation**: `DeficitRoundRobinScheduler`, `TokenBucketRateLimiter`, and `CircuitBreaker` hold state in **process-local** memory. In a multi-instance deployment, limits and fairness apply per worker instance unless fronted by consistent-hashed routing or Redis-backed coordination.
