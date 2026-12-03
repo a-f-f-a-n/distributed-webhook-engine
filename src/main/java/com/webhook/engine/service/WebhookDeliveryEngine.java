@@ -209,18 +209,14 @@ public class WebhookDeliveryEngine {
         if (availablePermits <= 0) {
             return;
         }
-        int pendingInScheduler = scheduler.pendingCount();
-        if (pendingInScheduler < DEFAULT_MAX_SCHEDULER_BACKLOG) {
-            int toPoll = Math.min(50, DEFAULT_MAX_SCHEDULER_BACKLOG - pendingInScheduler);
-            List<QueueMessage> polled = queue.poll(toPoll);
-            for (QueueMessage msg : polled) {
-                String tenantKey = resolveEndpoint(msg.event().endpointId())
-                        .map(WebhookEndpoint::tenantId)
-                        .orElse(msg.event().endpointId());
-                scheduler.enqueue(tenantKey, msg);
-            }
+        int batchLimit = Math.min(20, availablePermits);
+        List<QueueMessage> polled = queue.poll(batchLimit);
+        for (QueueMessage msg : polled) {
+            String tenantKey = resolveEndpoint(msg.event().endpointId())
+                    .map(WebhookEndpoint::tenantId)
+                    .orElse(msg.event().endpointId());
+            scheduler.enqueue(tenantKey, msg);
         }
-        int batchLimit = Math.min(10, availablePermits);
         List<QueueMessage> fairBatch = scheduler.pollBatch(batchLimit);
         if (fairBatch.isEmpty()) {
             return;
@@ -280,6 +276,17 @@ public class WebhookDeliveryEngine {
         WebhookEndpoint endpoint = resolveEndpoint(current.endpointId()).orElse(null);
         if (endpoint == null || !endpoint.enabled()) {
             String reason = endpoint == null ? "Endpoint not found" : "Endpoint disabled";
+            WebhookEvent dead = current.withDeadLetter(current.attemptCount(), reason);
+            if (repository.transitionEventState(current, dead)) {
+                publishToQueueOrOutbox(OutboxPort.Destination.DLQ, 0, dead);
+                dlqCounter.increment();
+            }
+            return DeliveryResult.deadLettered(0, reason);
+        }
+
+        Duration age = Duration.between(current.createdAt(), now);
+        if (age.compareTo(Duration.ofHours(24)) >= 0) {
+            String reason = "Max event age (24h) exceeded";
             WebhookEvent dead = current.withDeadLetter(current.attemptCount(), reason);
             if (repository.transitionEventState(current, dead)) {
                 publishToQueueOrOutbox(OutboxPort.Destination.DLQ, 0, dead);

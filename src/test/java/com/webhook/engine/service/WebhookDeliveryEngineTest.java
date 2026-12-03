@@ -209,9 +209,9 @@ class WebhookDeliveryEngineTest {
                 Map.of(), 0, DeliveryStatus.PENDING, clock.instant(), null, null
         ));
 
-        // Single pollAndDeliver batch (size 10) includes both Tenant 2 events despite Tenant 1's flood
+        // Single pollAndDeliver batch delivers all 14 and interleaves Tenant 2 ahead of Tenant 1's tail
         engine.pollAndDeliver();
-        assertEquals(10, deliveredOrder.size());
+        assertEquals(14, deliveredOrder.size());
         assertTrue(deliveredOrder.contains("t2-1"));
         assertTrue(deliveredOrder.contains("t2-2"));
     }
@@ -388,5 +388,23 @@ class WebhookDeliveryEngineTest {
         // Delivering current v1 succeeds
         assertTrue(engine.deliver(v1).delivered());
         assertEquals(1, httpCalls.get());
+    }
+
+    @Test
+    void deadLettersEventsExceedingMaxAge24Hours() {
+        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
+                repository, queue, (url, body, headers) -> new HttpResponse(200, "ok", null),
+                signer, rateLimiter, circuitBreaker, backoff, 3, clock
+        );
+
+        WebhookEvent oldEvent = new WebhookEvent(
+                "evt-old", "ep-1", "ping", "{}", Map.of(), 0,
+                DeliveryStatus.PENDING, clock.instant().minus(Duration.ofHours(25)), null, null
+        );
+        repository.saveEvent(oldEvent);
+
+        DeliveryResult result = engine.deliver(oldEvent);
+        assertEquals(DeliveryStatus.DEAD_LETTER, result.resultingStatus());
+        assertTrue(result.errorMessage().contains("Max event age"));
     }
 }
