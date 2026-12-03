@@ -6,9 +6,6 @@ import com.webhook.engine.security.UrlValidator.ValidatedTarget;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.Inet6Address;
-import java.net.URI;
-import java.net.URISyntaxException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.nio.charset.StandardCharsets;
@@ -21,7 +18,6 @@ public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort {
     private static final int MAX_RESPONSE_BYTES = 16 * 1024;
 
     static {
-        // Bound JVM DNS cache TTL to mitigate long-lived stale entries while limiting instant rebinding
         Security.setProperty("networkaddress.cache.ttl", "30");
     }
 
@@ -51,42 +47,17 @@ public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort {
             return new HttpResponse(0, null, "Blocked URL: " + e.getMessage());
         }
 
-        URI requestUri = target.uri();
-        // For plain HTTP, pin the connection directly to the validated IP to eliminate TOCTOU DNS rebinding
-        boolean pinnedHttp = "http".equalsIgnoreCase(requestUri.getScheme());
-        String originalHostHeader = null;
-        if (pinnedHttp) {
-            String ipLiteral = target.resolvedAddress() instanceof Inet6Address
-                    ? "[" + target.resolvedAddress().getHostAddress() + "]"
-                    : target.resolvedAddress().getHostAddress();
-            originalHostHeader = requestUri.getPort() > 0
-                    ? requestUri.getHost() + ":" + requestUri.getPort()
-                    : requestUri.getHost();
-            try {
-                requestUri = new URI(
-                        requestUri.getScheme(),
-                        requestUri.getUserInfo(),
-                        ipLiteral,
-                        requestUri.getPort(),
-                        requestUri.getPath(),
-                        requestUri.getQuery(),
-                        requestUri.getFragment()
-                );
-            } catch (URISyntaxException e) {
-                return new HttpResponse(0, null, "Invalid URI: " + e.getMessage());
-            }
-        }
-
         HttpRequest.Builder builder = HttpRequest.newBuilder()
-                .uri(requestUri)
+                .uri(target.uri())
                 .timeout(requestTimeout)
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body));
 
-        if (originalHostHeader != null) {
-            builder.header("Host", originalHostHeader);
-        }
-        headers.forEach(builder::header);
+        headers.forEach((k, v) -> {
+            if (!"host".equalsIgnoreCase(k) && !"content-length".equalsIgnoreCase(k)) {
+                builder.header(k, v);
+            }
+        });
 
         try {
             java.net.http.HttpResponse<InputStream> response =
