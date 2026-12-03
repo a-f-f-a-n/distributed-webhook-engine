@@ -220,6 +220,10 @@ public class DynamoDbWebhookRepositoryAdapter implements WebhookRepositoryPort {
         long version = item.containsKey("version")
                 ? Long.parseLong(item.get("version").n())
                 : 0L;
+        Instant createdAt = Instant.parse(item.get("createdAt").s());
+        Instant genStartedAt = item.containsKey("generationStartedAt")
+                ? Instant.parse(item.get("generationStartedAt").s())
+                : createdAt;
         return new WebhookEvent(
                 item.get("eventId").s(),
                 item.get("endpointId").s(),
@@ -230,7 +234,8 @@ public class DynamoDbWebhookRepositoryAdapter implements WebhookRepositoryPort {
                 replayGen,
                 version,
                 DeliveryStatus.valueOf(item.get("status").s()),
-                Instant.parse(item.get("createdAt").s()),
+                createdAt,
+                genStartedAt,
                 item.containsKey("nextAttemptAt") ? Instant.parse(item.get("nextAttemptAt").s()) : null,
                 item.containsKey("lastError") ? item.get("lastError").s() : null
         );

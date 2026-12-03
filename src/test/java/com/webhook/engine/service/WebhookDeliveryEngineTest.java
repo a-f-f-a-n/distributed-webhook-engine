@@ -372,18 +372,19 @@ class WebhookDeliveryEngineTest {
         );
         repository.saveEvent(v0);
 
-        // Pre-claim lease simulates another worker currently executing HTTP POST
+        // Pre-claim lease simulates another worker currently executing HTTP POST -> shouldAcknowledge is false
         assertTrue(repository.tryClaimForDelivery("evt-lease", 0, 0L, clock.instant(), clock.instant().plusSeconds(30)));
         DeliveryResult skipped = engine.deliver(v0);
         assertEquals(0, httpCalls.get());
-        assertEquals(DeliveryStatus.RETRY_SCHEDULED, skipped.resultingStatus());
+        assertFalse(skipped.shouldAcknowledge());
 
-        // Advance past lease expiry, update DB to version 1 (simulating progress), send stale v0 -> ignored
+        // Advance past lease expiry, update DB to version 1 (simulating progress), send stale v0 -> ignored & acked
         clock.advance(Duration.ofSeconds(31));
         WebhookEvent v1 = v0.withRetry(1, clock.instant(), "http 503");
         repository.saveEvent(v1);
-        engine.deliver(v0);
+        DeliveryResult staleResult = engine.deliver(v0);
         assertEquals(0, httpCalls.get());
+        assertTrue(staleResult.shouldAcknowledge());
 
         // Delivering current v1 succeeds
         assertTrue(engine.deliver(v1).delivered());
@@ -391,7 +392,7 @@ class WebhookDeliveryEngineTest {
     }
 
     @Test
-    void deadLettersEventsExceedingMaxAge24Hours() {
+    void deadLettersEventsExceedingMaxAge24HoursAndAllowsFreshWindowOnReplay() {
         WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
                 repository, queue, (url, body, headers) -> new HttpResponse(200, "ok", null),
                 signer, rateLimiter, circuitBreaker, backoff, 3, clock
@@ -406,5 +407,10 @@ class WebhookDeliveryEngineTest {
         DeliveryResult result = engine.deliver(oldEvent);
         assertEquals(DeliveryStatus.DEAD_LETTER, result.resultingStatus());
         assertTrue(result.errorMessage().contains("Max event age"));
+
+        // Replay gives fresh generationStartedAt window -> delivery succeeds!
+        assertEquals(1, engine.replayDeadLetters("ep-1"));
+        WebhookEvent replayed = repository.findEventById("evt-old").orElseThrow();
+        assertTrue(engine.deliver(replayed).delivered());
     }
 }

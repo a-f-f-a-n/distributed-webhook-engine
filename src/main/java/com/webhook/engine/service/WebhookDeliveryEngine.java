@@ -194,7 +194,7 @@ public class WebhookDeliveryEngine {
                     continue;
                 }
             }
-            WebhookEvent reset = dead.withReplay();
+            WebhookEvent reset = dead.withReplay(clock.instant());
             if (repository.transitionAndOutbox(dead, reset, OutboxPort.Destination.MAIN, 0, outbox)) {
                 if (outbox == null) {
                     queue.enqueue(reset);
@@ -226,16 +226,15 @@ public class WebhookDeliveryEngine {
         try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
             for (QueueMessage msg : fairBatch) {
                 if (!inFlightSemaphore.tryAcquire()) {
-                    String tenantKey = resolveEndpoint(msg.event().endpointId())
-                            .map(WebhookEndpoint::tenantId)
-                            .orElse(msg.event().endpointId());
-                    scheduler.enqueue(tenantKey, msg);
+                    // Leave unacknowledged in SQS rather than holding in local scheduler memory
                     continue;
                 }
                 executor.submit(() -> {
                     try {
-                        deliver(msg.event());
-                        queue.acknowledge(msg.receiptHandle());
+                        DeliveryResult result = deliver(msg.event());
+                        if (result.shouldAcknowledge()) {
+                            queue.acknowledge(msg.receiptHandle());
+                        }
                     } catch (RuntimeException ex) {
                         log.error("Unexpected failure delivering event {}; leaving unacknowledged for recovery",
                                 msg.event().eventId(), ex);
@@ -264,15 +263,13 @@ public class WebhookDeliveryEngine {
 
         Instant now = clock.instant();
         if (current.nextAttemptAt() != null && current.nextAttemptAt().isAfter(now)) {
-            Duration remaining = Duration.between(now, current.nextAttemptAt());
-            publishToQueueOrOutbox(OutboxPort.Destination.MAIN, (int) Math.max(1, remaining.toSeconds()), current);
-            return DeliveryResult.retryScheduled(0, "Not yet due for retry");
+            return DeliveryResult.deferred("Not yet due for retry");
         }
 
         if (!repository.tryClaimForDelivery(
                 current.eventId(), current.replayGeneration(), current.version(), now, now.plusSeconds(30))) {
-            log.debug("Event {} already claimed by another worker; skipping duplicate delivery", current.eventId());
-            return DeliveryResult.retryScheduled(0, "Delivery already claimed");
+            log.debug("Event {} already claimed by another worker; leaving unacknowledged for recovery", current.eventId());
+            return DeliveryResult.deferred("Delivery already claimed");
         }
 
         WebhookEndpoint endpoint = resolveEndpoint(current.endpointId()).orElse(null);
@@ -285,7 +282,7 @@ public class WebhookDeliveryEngine {
             return DeliveryResult.deadLettered(0, reason);
         }
 
-        Duration age = Duration.between(current.createdAt(), now);
+        Duration age = Duration.between(current.generationStartedAt(), now);
         if (age.compareTo(Duration.ofHours(24)) >= 0) {
             String reason = "Max event age (24h) exceeded";
             WebhookEvent dead = current.withDeadLetter(current.attemptCount(), reason);

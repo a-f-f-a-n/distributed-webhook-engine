@@ -78,13 +78,14 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
     public void saveEvent(WebhookEvent event) {
         jdbc.update("""
                 INSERT INTO webhook_events
-                    (event_id, endpoint_id, event_type, payload, headers_json, attempt_count, replay_generation, version, status, created_at, next_attempt_at, last_error)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (event_id, endpoint_id, event_type, payload, headers_json, attempt_count, replay_generation, version, status, created_at, generation_started_at, next_attempt_at, last_error)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (event_id) DO UPDATE SET
                     attempt_count = EXCLUDED.attempt_count,
                     replay_generation = EXCLUDED.replay_generation,
                     version = EXCLUDED.version,
                     status = EXCLUDED.status,
+                    generation_started_at = EXCLUDED.generation_started_at,
                     next_attempt_at = EXCLUDED.next_attempt_at,
                     last_error = EXCLUDED.last_error
                 """,
@@ -98,6 +99,7 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
                 event.version(),
                 event.status().name(),
                 Timestamp.from(event.createdAt()),
+                Timestamp.from(event.generationStartedAt()),
                 event.nextAttemptAt() != null ? Timestamp.from(event.nextAttemptAt()) : null,
                 event.lastError()
         );
@@ -368,6 +370,8 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
     private RowMapper<WebhookEvent> eventMapper() {
         return (rs, rowNum) -> {
             Timestamp nextTs = rs.getTimestamp("next_attempt_at");
+            Timestamp createdTs = rs.getTimestamp("created_at");
+            Timestamp genStartedTs = rs.getTimestamp("generation_started_at");
             return new WebhookEvent(
                     rs.getString("event_id"),
                     rs.getString("endpoint_id"),
@@ -378,7 +382,8 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
                     rs.getInt("replay_generation"),
                     rs.getLong("version"),
                     DeliveryStatus.valueOf(rs.getString("status")),
-                    rs.getTimestamp("created_at").toInstant(),
+                    createdTs.toInstant(),
+                    genStartedTs != null ? genStartedTs.toInstant() : createdTs.toInstant(),
                     nextTs != null ? nextTs.toInstant() : null,
                     rs.getString("last_error")
             );

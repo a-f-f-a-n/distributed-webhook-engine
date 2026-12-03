@@ -15,6 +15,7 @@ public record WebhookEvent(
         long version,
         DeliveryStatus status,
         Instant createdAt,
+        Instant generationStartedAt,
         Instant nextAttemptAt,
         String lastError
 ) {
@@ -30,7 +31,24 @@ public record WebhookEvent(
             Instant nextAttemptAt,
             String lastError) {
         this(eventId, endpointId, eventType, payload, headers,
-                attemptCount, 0, 0L, status, createdAt, nextAttemptAt, lastError);
+                attemptCount, 0, 0L, status, createdAt, createdAt, nextAttemptAt, lastError);
+    }
+
+    public WebhookEvent(
+            String eventId,
+            String endpointId,
+            String eventType,
+            String payload,
+            Map<String, String> headers,
+            int attemptCount,
+            int replayGeneration,
+            long version,
+            DeliveryStatus status,
+            Instant createdAt,
+            Instant nextAttemptAt,
+            String lastError) {
+        this(eventId, endpointId, eventType, payload, headers,
+                attemptCount, replayGeneration, version, status, createdAt, createdAt, nextAttemptAt, lastError);
     }
 
     public WebhookEvent {
@@ -51,13 +69,16 @@ public record WebhookEvent(
         if (createdAt == null) {
             createdAt = Instant.now();
         }
+        if (generationStartedAt == null) {
+            generationStartedAt = createdAt;
+        }
     }
 
     public WebhookEvent withRetry(int nextAttemptCount, Instant nextAttemptAt, String error) {
         return new WebhookEvent(
                 eventId, endpointId, eventType, payload, headers,
                 nextAttemptCount, replayGeneration, version + 1,
-                DeliveryStatus.RETRY_SCHEDULED, createdAt, nextAttemptAt, error
+                DeliveryStatus.RETRY_SCHEDULED, createdAt, generationStartedAt, nextAttemptAt, error
         );
     }
 
@@ -65,7 +86,7 @@ public record WebhookEvent(
         return new WebhookEvent(
                 eventId, endpointId, eventType, payload, headers,
                 attemptCount + 1, replayGeneration, version + 1,
-                DeliveryStatus.DELIVERED, createdAt, null, null
+                DeliveryStatus.DELIVERED, createdAt, generationStartedAt, null, null
         );
     }
 
@@ -73,15 +94,19 @@ public record WebhookEvent(
         return new WebhookEvent(
                 eventId, endpointId, eventType, payload, headers,
                 finalAttemptCount, replayGeneration, version + 1,
-                DeliveryStatus.DEAD_LETTER, createdAt, null, error
+                DeliveryStatus.DEAD_LETTER, createdAt, generationStartedAt, null, error
         );
     }
 
     public WebhookEvent withReplay() {
+        return withReplay(Instant.now());
+    }
+
+    public WebhookEvent withReplay(Instant replayedAt) {
         return new WebhookEvent(
                 eventId, endpointId, eventType, payload, headers,
                 0, replayGeneration + 1, version + 1,
-                DeliveryStatus.PENDING, createdAt, null, null
+                DeliveryStatus.PENDING, createdAt, replayedAt, null, null
         );
     }
 }
