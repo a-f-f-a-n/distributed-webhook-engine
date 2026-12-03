@@ -29,7 +29,7 @@ public class UrlValidator {
         return validateAndResolve(rawUrl).uri();
     }
 
-    public ValidatedTarget validateAndResolve(String rawUrl) {
+    public URI parseAndValidateUri(String rawUrl) {
         if (rawUrl == null || rawUrl.isBlank()) {
             throw new IllegalArgumentException("targetUrl must not be blank");
         }
@@ -44,11 +44,19 @@ public class UrlValidator {
         if (!ALLOWED_SCHEMES.contains(scheme)) {
             throw new IllegalArgumentException("Unsupported URL scheme: " + scheme);
         }
+        if (uri.getUserInfo() != null && !uri.getUserInfo().isBlank()) {
+            throw new IllegalArgumentException("targetUrl must not contain userInfo credentials");
+        }
         String host = uri.getHost();
         if (host == null || host.isBlank()) {
             throw new IllegalArgumentException("targetUrl must include a valid host");
         }
+        return uri;
+    }
 
+    public ValidatedTarget validateAndResolve(String rawUrl) {
+        URI uri = parseAndValidateUri(rawUrl);
+        String host = uri.getHost();
         try {
             InetAddress[] addresses = resolveAndValidateAll(host);
             return new ValidatedTarget(uri, addresses[0]);
@@ -86,8 +94,8 @@ public class UrlValidator {
         if (raw.length == 4) {
             return isBlockedIpv4(raw);
         } else if (raw.length == 16) {
-            // Check IPv4-mapped IPv6 addresses (::ffff:0:0/96)
-            if (isIpv4MappedIpv6(raw)) {
+            // Check IPv4-mapped IPv6 (::ffff:0:0/96) and deprecated IPv4-compatible IPv6 (::/96)
+            if (isIpv4MappedIpv6(raw) || isIpv4CompatibleIpv6(raw)) {
                 byte[] v4 = new byte[4];
                 System.arraycopy(raw, 12, v4, 0, 4);
                 try {
@@ -101,9 +109,29 @@ public class UrlValidator {
                 }
                 return isBlockedIpv4(v4);
             }
-            int first = raw[0] & 0xFF;
+            int b0 = raw[0] & 0xFF;
+            int b1 = raw[1] & 0xFF;
+            int b2 = raw[2] & 0xFF;
+            int b3 = raw[3] & 0xFF;
             // fc00::/7 Unique Local Addresses (IPv6 private)
-            if ((first & 0xFE) == 0xFC) {
+            if ((b0 & 0xFE) == 0xFC) {
+                return true;
+            }
+            // 64:ff9b::/96 & 64:ff9b:1::/48 (NAT64 — can embed private/metadata IPv4)
+            if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B) {
+                return true;
+            }
+            // 2002::/16 (6to4 — embeds arbitrary IPv4)
+            if (b0 == 0x20 && b1 == 0x02) {
+                return true;
+            }
+            // 2001:0000::/32 (Teredo) and 2001:0db8::/32 (Documentation)
+            if (b0 == 0x20 && b1 == 0x01 && ((b2 == 0x00 && b3 == 0x00) || (b2 == 0x0D && b3 == 0xB8))) {
+                return true;
+            }
+            // 100::/64 (Discard-Only)
+            if (b0 == 0x01 && b1 == 0x00 && b2 == 0x00 && b3 == 0x00
+                    && raw[4] == 0 && raw[5] == 0 && raw[6] == 0 && raw[7] == 0) {
                 return true;
             }
         }
@@ -113,7 +141,8 @@ public class UrlValidator {
     private static boolean isBlockedIpv4(byte[] raw) {
         int first = raw[0] & 0xFF;
         int second = raw[1] & 0xFF;
-        if (first == 0 || first == 10 || first == 127) {
+        int third = raw[2] & 0xFF;
+        if (first == 0 || first == 10 || first == 127 || first >= 240) {
             return true;
         }
         if (first == 100 && second >= 64 && second <= 127) {
@@ -126,6 +155,16 @@ public class UrlValidator {
             return true;
         }
         if (first == 192 && second == 168) {
+            return true;
+        }
+        // 192.0.0.0/24 (IETF), 192.0.2.0/24 (TEST-NET-1), 198.51.100.0/24 (TEST-NET-2), 203.0.113.0/24 (TEST-NET-3)
+        if (first == 192 && second == 0 && (third == 0 || third == 2)) {
+            return true;
+        }
+        if (first == 198 && second == 51 && third == 100) {
+            return true;
+        }
+        if (first == 203 && second == 0 && third == 113) {
             return true;
         }
         // 198.18.0.0/15 benchmark/interconnect
@@ -142,5 +181,14 @@ public class UrlValidator {
             }
         }
         return (raw[10] & 0xFF) == 0xFF && (raw[11] & 0xFF) == 0xFF;
+    }
+
+    private static boolean isIpv4CompatibleIpv6(byte[] raw) {
+        for (int i = 0; i < 12; i++) {
+            if (raw[i] != 0) {
+                return false;
+            }
+        }
+        return true;
     }
 }

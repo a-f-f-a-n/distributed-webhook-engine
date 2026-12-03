@@ -23,9 +23,11 @@ import java.security.Security;
 import java.time.Duration;
 import java.util.Map;
 
-public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort {
+public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort, AutoCloseable {
 
     private static final int MAX_RESPONSE_BYTES = 16 * 1024;
+    private static final int MAX_CONN_TOTAL = 128;
+    private static final int MAX_CONN_PER_ROUTE = 32;
 
     static {
         Security.setProperty("networkaddress.cache.ttl", "30");
@@ -46,18 +48,21 @@ public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort {
                 try {
                     return urlValidator.resolveAndValidateAll(host);
                 } catch (IllegalArgumentException e) {
-                    throw new UnknownHostException(e.getMessage());
+                    throw new UnknownHostException("Blocked URL: " + e.getMessage());
                 }
             }
 
             @Override
             public String resolveCanonicalHostname(String host) throws UnknownHostException {
-                return resolve(host)[0].getCanonicalHostName();
+                resolve(host);
+                return host;
             }
         };
 
         var connManager = PoolingHttpClientConnectionManagerBuilder.create()
                 .setDnsResolver(pinningResolver)
+                .setMaxConnTotal(MAX_CONN_TOTAL)
+                .setMaxConnPerRoute(MAX_CONN_PER_ROUTE)
                 .setDefaultConnectionConfig(ConnectionConfig.custom()
                         .setConnectTimeout(Timeout.of(connectTimeout))
                         .build())
@@ -77,14 +82,14 @@ public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort {
 
     @Override
     public HttpResponse post(String url, String body, Map<String, String> headers) {
-        ValidatedTarget target;
+        java.net.URI targetUri;
         try {
-            target = urlValidator.validateAndResolve(url);
+            targetUri = urlValidator.parseAndValidateUri(url);
         } catch (IllegalArgumentException e) {
             return new HttpResponse(0, null, "Blocked URL: " + e.getMessage());
         }
 
-        HttpPost post = new HttpPost(target.uri());
+        HttpPost post = new HttpPost(targetUri);
         post.setHeader("Content-Type", "application/json");
         post.setEntity(new StringEntity(body, ContentType.APPLICATION_JSON));
 
@@ -104,6 +109,12 @@ public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort {
         } catch (IOException e) {
             return new HttpResponse(0, null, e.getMessage());
         }
+    }
+
+    @jakarta.annotation.PreDestroy
+    @Override
+    public void close() throws IOException {
+        httpClient.close();
     }
 
     private String readBounded(InputStream in) throws IOException {
