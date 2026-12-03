@@ -1,6 +1,9 @@
 spring:
   application:
     name: distributed-webhook-engine
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration
 
 webhook:
   engine:
@@ -17,6 +20,7 @@ webhook:
   aws:
     enabled: false
     region: us-east-1
+    endpoint-override: ""
     sqs:
       queue-url: ""
       dlq-url: ""
@@ -24,6 +28,9 @@ webhook:
       endpoints-table: webhook_endpoints
       events-table: webhook_events
       attempts-table: webhook_delivery_attempts
+      idempotency-table: webhook_idempotency
+  postgres:
+    enabled: false
 
 management:
   endpoints:

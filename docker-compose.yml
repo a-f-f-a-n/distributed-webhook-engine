@@ -1,0 +1,23 @@
+services:
+  localstack:
+    image: localstack/localstack:3.8
+    container_name: webhook-localstack
+    ports:
+      - "4566:4566"
+    environment:
+      - SERVICES=sqs,dynamodb
+      - DEFAULT_REGION=us-east-1
+    volumes:
+      - ./localstack-init:/etc/localstack/init/ready.d
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: webhook-postgres
+    ports:
+      - "5432:5432"
+    environment:
+      - POSTGRES_DB=webhook_engine
+      - POSTGRES_USER=webhook
+      - POSTGRES_PASSWORD=webhook
+    volumes:
+      - ./src/main/resources/db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql

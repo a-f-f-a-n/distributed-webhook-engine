@@ -1,0 +1,19 @@
+spring:
+  autoconfigure:
+    exclude: []
+  datasource:
+    url: jdbc:postgresql://localhost:5432/webhook_engine
+    username: webhook
+    password: webhook
+    driver-class-name: org.postgresql.Driver
+
+webhook:
+  aws:
+    enabled: true
+    region: us-east-1
+    endpoint-override: http://localhost:4566
+    sqs:
+      queue-url: http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/webhooks-queue
+      dlq-url: http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/webhooks-dlq
+  postgres:
+    enabled: true

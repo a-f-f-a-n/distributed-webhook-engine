@@ -1,28 +1,39 @@
 package com.webhook.engine.config;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.webhook.engine.adapter.dynamodb.DynamoDbIdempotencyStoreAdapter;
 import com.webhook.engine.adapter.dynamodb.DynamoDbWebhookRepositoryAdapter;
 import com.webhook.engine.adapter.http.JavaHttpWebhookClientAdapter;
+import com.webhook.engine.adapter.memory.InMemoryIdempotencyStoreAdapter;
 import com.webhook.engine.adapter.memory.InMemoryWebhookQueueAdapter;
 import com.webhook.engine.adapter.memory.InMemoryWebhookRepositoryAdapter;
+import com.webhook.engine.adapter.postgres.PostgresWebhookRepositoryAdapter;
 import com.webhook.engine.adapter.sqs.SqsWebhookQueueAdapter;
+import com.webhook.engine.domain.WebhookEvent;
+import com.webhook.engine.port.IdempotencyStorePort;
 import com.webhook.engine.port.WebhookHttpClientPort;
 import com.webhook.engine.port.WebhookQueuePort;
 import com.webhook.engine.port.WebhookRepositoryPort;
 import com.webhook.engine.resilience.CircuitBreaker;
+import com.webhook.engine.resilience.DeficitRoundRobinScheduler;
 import com.webhook.engine.resilience.ExponentialBackoffJitter;
 import com.webhook.engine.resilience.TokenBucketRateLimiter;
 import com.webhook.engine.security.HmacSigner;
 import com.webhook.engine.service.WebhookDeliveryEngine;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.jdbc.core.JdbcTemplate;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.sqs.SqsClient;
 
+import java.net.URI;
 import java.time.Clock;
 import java.time.Duration;
 
@@ -79,17 +90,25 @@ public class EngineConfig {
     @Bean
     @ConditionalOnProperty(prefix = "webhook.aws", name = "enabled", havingValue = "true")
     public SqsClient sqsClient(WebhookProperties props) {
-        return SqsClient.builder()
-                .region(Region.of(props.getAws().getRegion()))
-                .build();
+        var builder = SqsClient.builder().region(Region.of(props.getAws().getRegion()));
+        String override = props.getAws().getEndpointOverride();
+        if (override != null && !override.isBlank()) {
+            builder.endpointOverride(URI.create(override))
+                    .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("test", "test")));
+        }
+        return builder.build();
     }
 
     @Bean
     @ConditionalOnProperty(prefix = "webhook.aws", name = "enabled", havingValue = "true")
     public DynamoDbClient dynamoDbClient(WebhookProperties props) {
-        return DynamoDbClient.builder()
-                .region(Region.of(props.getAws().getRegion()))
-                .build();
+        var builder = DynamoDbClient.builder().region(Region.of(props.getAws().getRegion()));
+        String override = props.getAws().getEndpointOverride();
+        if (override != null && !override.isBlank()) {
+            builder.endpointOverride(URI.create(override))
+                    .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("test", "test")));
+        }
+        return builder.build();
     }
 
     @Bean
@@ -101,6 +120,26 @@ public class EngineConfig {
 
     @Bean
     @ConditionalOnProperty(prefix = "webhook.aws", name = "enabled", havingValue = "true")
+    public IdempotencyStorePort dynamoDbIdempotencyStoreAdapter(
+            DynamoDbClient dynamoDbClient,
+            WebhookProperties props,
+            Clock clock) {
+        return new DynamoDbIdempotencyStoreAdapter(
+                dynamoDbClient,
+                props.getAws().getDynamodb().getIdempotencyTable(),
+                clock
+        );
+    }
+
+    @Bean
+    @ConditionalOnProperty(prefix = "webhook.postgres", name = "enabled", havingValue = "true")
+    public WebhookRepositoryPort postgresWebhookRepositoryAdapter(JdbcTemplate jdbcTemplate, ObjectMapper objectMapper) {
+        return new PostgresWebhookRepositoryAdapter(jdbcTemplate, objectMapper);
+    }
+
+    @Bean
+    @ConditionalOnProperty(prefix = "webhook.aws", name = "enabled", havingValue = "true")
+    @ConditionalOnMissingBean(WebhookRepositoryPort.class)
     public WebhookRepositoryPort dynamoDbWebhookRepositoryAdapter(
             DynamoDbClient dynamoDbClient,
             ObjectMapper objectMapper,
@@ -128,6 +167,12 @@ public class EngineConfig {
     }
 
     @Bean
+    @ConditionalOnMissingBean(IdempotencyStorePort.class)
+    public IdempotencyStorePort inMemoryIdempotencyStoreAdapter(Clock clock) {
+        return new InMemoryIdempotencyStoreAdapter(clock);
+    }
+
+    @Bean
     public WebhookDeliveryEngine webhookDeliveryEngine(
             WebhookRepositoryPort repository,
             WebhookQueuePort queue,
@@ -136,6 +181,8 @@ public class EngineConfig {
             TokenBucketRateLimiter rateLimiter,
             CircuitBreaker circuitBreaker,
             ExponentialBackoffJitter backoff,
+            IdempotencyStorePort idempotencyStore,
+            MeterRegistry meterRegistry,
             WebhookProperties props,
             Clock clock) {
         return new WebhookDeliveryEngine(
@@ -146,6 +193,9 @@ public class EngineConfig {
                 rateLimiter,
                 circuitBreaker,
                 backoff,
+                new DeficitRoundRobinScheduler<WebhookEvent>(),
+                idempotencyStore,
+                meterRegistry,
                 props.getEngine().getMaxAttempts(),
                 clock
         );

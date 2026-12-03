@@ -7,22 +7,14 @@ public class WebhookProperties {
 
     private Engine engine = new Engine();
     private Aws aws = new Aws();
+    private Postgres postgres = new Postgres();
 
-    public Engine getEngine() {
-        return engine;
-    }
-
-    public void setEngine(Engine engine) {
-        this.engine = engine;
-    }
-
-    public Aws getAws() {
-        return aws;
-    }
-
-    public void setAws(Aws aws) {
-        this.aws = aws;
-    }
+    public Engine getEngine() { return engine; }
+    public void setEngine(Engine engine) { this.engine = engine; }
+    public Aws getAws() { return aws; }
+    public void setAws(Aws aws) { this.aws = aws; }
+    public Postgres getPostgres() { return postgres; }
+    public void setPostgres(Postgres postgres) { this.postgres = postgres; }
 
     public static class Engine {
         private int maxAttempts = 5;
@@ -61,6 +53,7 @@ public class WebhookProperties {
     public static class Aws {
         private boolean enabled = false;
         private String region = "us-east-1";
+        private String endpointOverride = "";
         private Sqs sqs = new Sqs();
         private DynamoDb dynamodb = new DynamoDb();
 
@@ -68,6 +61,8 @@ public class WebhookProperties {
         public void setEnabled(boolean enabled) { this.enabled = enabled; }
         public String getRegion() { return region; }
         public void setRegion(String region) { this.region = region; }
+        public String getEndpointOverride() { return endpointOverride; }
+        public void setEndpointOverride(String endpointOverride) { this.endpointOverride = endpointOverride; }
         public Sqs getSqs() { return sqs; }
         public void setSqs(Sqs sqs) { this.sqs = sqs; }
         public DynamoDb getDynamodb() { return dynamodb; }
@@ -87,6 +82,7 @@ public class WebhookProperties {
             private String endpointsTable = "webhook_endpoints";
             private String eventsTable = "webhook_events";
             private String attemptsTable = "webhook_delivery_attempts";
+            private String idempotencyTable = "webhook_idempotency";
 
             public String getEndpointsTable() { return endpointsTable; }
             public void setEndpointsTable(String endpointsTable) { this.endpointsTable = endpointsTable; }
@@ -94,6 +90,15 @@ public class WebhookProperties {
             public void setEventsTable(String eventsTable) { this.eventsTable = eventsTable; }
             public String getAttemptsTable() { return attemptsTable; }
             public void setAttemptsTable(String attemptsTable) { this.attemptsTable = attemptsTable; }
+            public String getIdempotencyTable() { return idempotencyTable; }
+            public void setIdempotencyTable(String idempotencyTable) { this.idempotencyTable = idempotencyTable; }
         }
+    }
+
+    public static class Postgres {
+        private boolean enabled = false;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
     }
 }
