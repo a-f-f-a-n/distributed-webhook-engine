@@ -31,8 +31,8 @@ public class SecretEncryptor {
     }
 
     public String encrypt(String plaintext) {
-        if (plaintext == null || plaintext.startsWith(PREFIX)) {
-            return plaintext;
+        if (plaintext == null) {
+            return null;
         }
         try {
             byte[] iv = new byte[IV_LENGTH];

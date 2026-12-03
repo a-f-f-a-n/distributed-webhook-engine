@@ -15,8 +15,9 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(IllegalArgumentException.class)
     public ResponseEntity<Map<String, String>> handleIllegalArgument(IllegalArgumentException ex) {
+        String msg = ex.getMessage() != null ? ex.getMessage() : "Invalid request";
         return ResponseEntity.status(HttpStatus.BAD_REQUEST)
-                .body(Map.of("error", ex.getMessage()));
+                .body(Map.of("error", msg));
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
@@ -25,12 +26,13 @@ public class GlobalExceptionHandler {
                 .map(fe -> fe.getField() + ": " + fe.getDefaultMessage())
                 .collect(Collectors.joining("; "));
         return ResponseEntity.status(HttpStatus.BAD_REQUEST)
-                .body(Map.of("error", message));
+                .body(Map.of("error", message.isBlank() ? "Validation failed" : message));
     }
 
     @ExceptionHandler(DuplicateEventException.class)
     public ResponseEntity<Map<String, String>> handleDuplicateEvent(DuplicateEventException ex) {
+        String msg = ex.getMessage() != null ? ex.getMessage() : "Duplicate event conflict";
         return ResponseEntity.status(HttpStatus.CONFLICT)
-                .body(Map.of("error", ex.getMessage()));
+                .body(Map.of("error", msg));
     }
 }

@@ -189,5 +189,36 @@ class WebhookControllerIntegrationTest {
                 .andExpect(status().isOk())
                 .andReturn();
         assertEquals(0, objectMapper.readTree(tenantBReplay.getResponse().getContentAsString()).get("replayed").asInt());
+
+        // Cross-tenant dispatch returns 404 (no endpoint existence oracle)
+        mockMvc.perform(post("/api/v1/webhooks/dispatch")
+                        .header("X-Api-Key", "tenant-b-key")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(dispatchJson))
+                .andExpect(status().isNotFound());
+
+        // Header with CRLF injection -> 400 Bad Request
+        String crlfHeaderJson = """
+                {
+                  "endpointId": "%s",
+                  "eventType": "customer.updated",
+                  "payload": "{\\"ok\\":true}",
+                  "headers": {"X-Custom": "bad\\r\\nInjected: 1"}
+                }
+                """.formatted(endpointId);
+        mockMvc.perform(post("/api/v1/webhooks/dispatch")
+                        .header("X-Api-Key", "dev-api-key")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(crlfHeaderJson))
+                .andExpect(status().isBadRequest());
+
+        // Disable endpoint via PATCH
+        MvcResult patched = mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                        .patch("/api/v1/endpoints/{endpointId}", endpointId)
+                        .param("enabled", "false")
+                        .header("X-Api-Key", "dev-api-key"))
+                .andExpect(status().isOk())
+                .andReturn();
+        assertFalse(objectMapper.readTree(patched.getResponse().getContentAsString()).get("enabled").asBoolean());
     }
 }

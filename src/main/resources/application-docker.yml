@@ -19,3 +19,7 @@ webhook:
     enabled: true
   security:
     allow-private-targets: true
+
+management:
+  server:
+    address: 0.0.0.0

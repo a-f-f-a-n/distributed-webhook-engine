@@ -63,8 +63,18 @@ public class EngineConfig {
     }
 
     @Bean
-    public SecretEncryptor secretEncryptor(WebhookProperties props) {
-        return new SecretEncryptor(props.getSecurity().getEncryptionKey());
+    public SecretEncryptor secretEncryptor(WebhookProperties props, org.springframework.core.env.Environment env) {
+        String key = props.getSecurity().getEncryptionKey();
+        boolean isProd = java.util.Arrays.asList(env.getActiveProfiles()).contains("prod");
+        if (isProd) {
+            if ("dev-only-change-me-in-production".equals(key) || key == null || key.length() < 16) {
+                throw new IllegalStateException("Production profile requires a non-default webhook.security.encryption-key (>= 16 chars)");
+            }
+            if (props.getSecurity().getApiKeys().containsKey("dev-api-key")) {
+                throw new IllegalStateException("Production profile must not retain default dev-api-key");
+            }
+        }
+        return new SecretEncryptor(key);
     }
 
     @Bean

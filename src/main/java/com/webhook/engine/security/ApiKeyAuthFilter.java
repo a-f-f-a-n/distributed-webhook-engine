@@ -48,14 +48,14 @@ public class ApiKeyAuthFilter extends OncePerRequestFilter {
             HttpServletResponse response,
             FilterChain filterChain) throws ServletException, IOException {
         String apiKey = request.getHeader(HEADER_API_KEY);
-        if (apiKey == null || !apiKeysToTenants.containsKey(apiKey)) {
+        String tenantId = resolveTenantConstantTime(apiKey);
+        if (tenantId == null) {
             response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
             response.setContentType("application/json");
             response.getWriter().write("{\"error\":\"Missing or invalid X-Api-Key\"}");
             return;
         }
 
-        String tenantId = apiKeysToTenants.get(apiKey);
         if (!apiRateLimiter.tryAcquire("api:" + tenantId, apiBurstCapacity, apiRequestsPerSecond)) {
             response.setStatus(429);
             response.setContentType("application/json");
@@ -65,5 +65,20 @@ public class ApiKeyAuthFilter extends OncePerRequestFilter {
 
         request.setAttribute(ATTR_TENANT_ID, tenantId);
         filterChain.doFilter(request, response);
+    }
+
+    private String resolveTenantConstantTime(String providedKey) {
+        if (providedKey == null || providedKey.isEmpty()) {
+            return null;
+        }
+        byte[] providedBytes = providedKey.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        String matchedTenant = null;
+        for (Map.Entry<String, String> entry : apiKeysToTenants.entrySet()) {
+            byte[] expectedBytes = entry.getKey().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            if (java.security.MessageDigest.isEqual(expectedBytes, providedBytes)) {
+                matchedTenant = entry.getValue();
+            }
+        }
+        return matchedTenant;
     }
 }

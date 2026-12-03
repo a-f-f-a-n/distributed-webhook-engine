@@ -38,23 +38,30 @@ import java.util.UUID;
 @RequestMapping("/api/v1")
 public class WebhookController {
 
+    private static final int MAX_HEADER_KEY_LENGTH = 128;
+    private static final int MAX_HEADER_VALUE_LENGTH = 2048;
+    private static final int MAX_SERIALIZED_UTF8_BYTES = 200 * 1024;
+
     private final WebhookRepositoryPort repository;
     private final WebhookDeliveryEngine deliveryEngine;
     private final UrlValidator urlValidator;
     private final SecretEncryptor secretEncryptor;
     private final OutboxPort outbox;
+    private final java.time.Clock clock;
 
     public WebhookController(
             WebhookRepositoryPort repository,
             WebhookDeliveryEngine deliveryEngine,
             UrlValidator urlValidator,
             SecretEncryptor secretEncryptor,
-            Optional<OutboxPort> outbox) {
+            Optional<OutboxPort> outbox,
+            java.time.Clock clock) {
         this.repository = repository;
         this.deliveryEngine = deliveryEngine;
         this.urlValidator = urlValidator;
         this.secretEncryptor = secretEncryptor;
         this.outbox = outbox.orElse(null);
+        this.clock = clock;
     }
 
     @PostMapping("/endpoints")
@@ -72,7 +79,7 @@ public class WebhookController {
                 true,
                 request.maxRequestsPerSecond(),
                 request.burstCapacity(),
-                Instant.now()
+                clock.instant()
         );
         repository.saveEndpoint(endpoint);
         return ResponseEntity.status(HttpStatus.CREATED).body(EndpointResponse.from(endpoint));
@@ -91,6 +98,32 @@ public class WebhookController {
         return ResponseEntity.ok(EndpointResponse.from(endpoint));
     }
 
+    @org.springframework.web.bind.annotation.PatchMapping("/endpoints/{endpointId}")
+    public ResponseEntity<EndpointResponse> updateEndpointStatus(
+            @PathVariable String endpointId,
+            @RequestParam("enabled") boolean enabled,
+            HttpServletRequest httpRequest) {
+        String tenantId = requireTenant(httpRequest);
+        WebhookEndpoint existing = repository.findEndpointById(endpointId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Endpoint not found"));
+        if (!tenantId.equals(existing.tenantId())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Access denied");
+        }
+        WebhookEndpoint updated = new WebhookEndpoint(
+                existing.id(),
+                existing.tenantId(),
+                existing.targetUrl(),
+                existing.signingSecret(),
+                enabled,
+                existing.maxRequestsPerSecond(),
+                existing.burstCapacity(),
+                existing.createdAt()
+        );
+        repository.saveEndpoint(updated);
+        deliveryEngine.invalidateEndpointCache(endpointId);
+        return ResponseEntity.ok(EndpointResponse.from(updated));
+    }
+
     @PostMapping("/webhooks/dispatch")
     public ResponseEntity<DispatchWebhookResponse> dispatch(
             @Valid @RequestBody DispatchWebhookRequest request,
@@ -98,32 +131,55 @@ public class WebhookController {
             HttpServletRequest httpRequest) {
         String tenantId = requireTenant(httpRequest);
         WebhookEndpoint endpoint = repository.findEndpointById(request.endpointId())
-                .orElseThrow(() -> new IllegalArgumentException("Unknown endpoint: " + request.endpointId()));
-        if (!tenantId.equals(endpoint.tenantId())) {
-            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Access denied");
-        }
+                .filter(ep -> tenantId.equals(ep.tenantId()))
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Endpoint not found"));
+
+        int totalUtf8Bytes = request.payload().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
         if (request.headers() != null) {
-            for (String key : request.headers().keySet()) {
-                if (key != null && key.toLowerCase().startsWith("x-webhook-")) {
+            for (Map.Entry<String, String> entry : request.headers().entrySet()) {
+                String key = entry.getKey();
+                String val = entry.getValue();
+                if (key == null || key.isBlank() || key.length() > MAX_HEADER_KEY_LENGTH || containsControlChars(key)) {
+                    throw new IllegalArgumentException("Invalid header key");
+                }
+                if (key.toLowerCase().startsWith("x-webhook-")) {
                     throw new IllegalArgumentException("Reserved header prefix X-Webhook- is not allowed");
                 }
+                if (val == null || val.length() > MAX_HEADER_VALUE_LENGTH || containsControlChars(val)) {
+                    throw new IllegalArgumentException("Invalid header value for key: " + key);
+                }
+                totalUtf8Bytes += key.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+                        + val.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
             }
+        }
+        if (totalUtf8Bytes > MAX_SERIALIZED_UTF8_BYTES) {
+            throw new IllegalArgumentException("Payload and headers exceed maximum allowed size of 200 KiB");
         }
 
         WebhookEvent event = new WebhookEvent(
                 UUID.randomUUID().toString(),
-                request.endpointId(),
+                endpoint.id(),
                 request.eventType(),
                 request.payload(),
                 request.headers(),
                 0,
                 DeliveryStatus.PENDING,
-                Instant.now(),
+                clock.instant(),
                 null,
                 null
         );
         WebhookEvent submitted = deliveryEngine.submit(event, idempotencyKey);
         return ResponseEntity.accepted().body(new DispatchWebhookResponse(submitted.eventId(), submitted.status()));
+    }
+
+    private static boolean containsControlChars(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 0x20 || c == 0x7F) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @GetMapping("/webhooks/{eventId}")
