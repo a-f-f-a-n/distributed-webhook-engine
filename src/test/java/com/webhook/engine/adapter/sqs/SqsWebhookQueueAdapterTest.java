@@ -1,0 +1,99 @@
+package com.webhook.engine.adapter.sqs;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.webhook.engine.domain.DeliveryStatus;
+import com.webhook.engine.domain.WebhookEvent;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import software.amazon.awssdk.services.sqs.SqsClient;
+import software.amazon.awssdk.services.sqs.model.DeleteMessageRequest;
+import software.amazon.awssdk.services.sqs.model.Message;
+import software.amazon.awssdk.services.sqs.model.ReceiveMessageRequest;
+import software.amazon.awssdk.services.sqs.model.ReceiveMessageResponse;
+import software.amazon.awssdk.services.sqs.model.SendMessageRequest;
+import software.amazon.awssdk.services.sqs.model.SendMessageResponse;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+class SqsWebhookQueueAdapterTest {
+
+    private SqsClient sqsClient;
+    private ObjectMapper objectMapper;
+    private SqsWebhookQueueAdapter adapter;
+
+    @BeforeEach
+    void setUp() {
+        sqsClient = mock(SqsClient.class);
+        objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
+        adapter = new SqsWebhookQueueAdapter(
+                sqsClient,
+                objectMapper,
+                "https://sqs.us-east-1.amazonaws.com/123456789012/webhooks",
+                "https://sqs.us-east-1.amazonaws.com/123456789012/webhooks-dlq"
+        );
+        when(sqsClient.sendMessage(any(SendMessageRequest.class)))
+                .thenReturn(SendMessageResponse.builder().messageId("msg-1").build());
+    }
+
+    @Test
+    void enqueuesDelayedRetryCappedAt900Seconds() {
+        WebhookEvent event = sampleEvent();
+        adapter.enqueueDelayed(event, Duration.ofMinutes(30));
+
+        ArgumentCaptor<SendMessageRequest> captor = ArgumentCaptor.forClass(SendMessageRequest.class);
+        verify(sqsClient).sendMessage(captor.capture());
+
+        assertEquals("https://sqs.us-east-1.amazonaws.com/123456789012/webhooks", captor.getValue().queueUrl());
+        assertEquals(900, captor.getValue().delaySeconds());
+    }
+
+    @Test
+    void enqueuesDeadLetterToDlqUrl() {
+        WebhookEvent event = sampleEvent().withDeadLetter(5, "HTTP 503");
+        adapter.enqueueDeadLetter(event);
+
+        ArgumentCaptor<SendMessageRequest> captor = ArgumentCaptor.forClass(SendMessageRequest.class);
+        verify(sqsClient).sendMessage(captor.capture());
+
+        assertEquals("https://sqs.us-east-1.amazonaws.com/123456789012/webhooks-dlq", captor.getValue().queueUrl());
+    }
+
+    @Test
+    void pollsAndDeletesReceivedMessages() throws Exception {
+        WebhookEvent event = sampleEvent();
+        String json = objectMapper.writeValueAsString(event);
+
+        when(sqsClient.receiveMessage(any(ReceiveMessageRequest.class)))
+                .thenReturn(ReceiveMessageResponse.builder()
+                        .messages(Message.builder().body(json).receiptHandle("rh-123").build())
+                        .build());
+
+        List<WebhookEvent> polled = adapter.poll(5);
+
+        assertEquals(1, polled.size());
+        assertEquals(event.eventId(), polled.getFirst().eventId());
+
+        ArgumentCaptor<DeleteMessageRequest> deleteCaptor = ArgumentCaptor.forClass(DeleteMessageRequest.class);
+        verify(sqsClient).deleteMessage(deleteCaptor.capture());
+        assertEquals("rh-123", deleteCaptor.getValue().receiptHandle());
+    }
+
+    private WebhookEvent sampleEvent() {
+        return new WebhookEvent(
+                "evt-1", "ep-1", "order.created", "{\"id\":1}",
+                Map.of("X-Custom", "val"), 0, DeliveryStatus.PENDING,
+                Instant.parse("2026-12-02T12:00:00Z"), null, null
+        );
+    }
+}

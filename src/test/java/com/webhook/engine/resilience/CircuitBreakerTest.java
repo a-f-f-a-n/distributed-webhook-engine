@@ -1,0 +1,61 @@
+package com.webhook.engine.resilience;
+
+import com.webhook.engine.resilience.CircuitBreaker.State;
+import com.webhook.engine.support.MutableClock;
+import org.junit.jupiter.api.Test;
+
+import java.time.Duration;
+import java.time.Instant;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class CircuitBreakerTest {
+
+    @Test
+    void transitionsThroughClosedOpenHalfOpenAndBackToClosed() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-02T12:00:00Z"));
+        CircuitBreaker cb = new CircuitBreaker(3, Duration.ofSeconds(30), 2, clock);
+
+        assertEquals(State.CLOSED, cb.getState("ep-1"));
+        assertTrue(cb.allowRequest("ep-1"));
+
+        cb.recordFailure("ep-1");
+        cb.recordFailure("ep-1");
+        assertEquals(State.CLOSED, cb.getState("ep-1"));
+
+        // 3rd consecutive failure trips circuit OPEN
+        cb.recordFailure("ep-1");
+        assertEquals(State.OPEN, cb.getState("ep-1"));
+        assertFalse(cb.allowRequest("ep-1"));
+
+        // After openDuration elapses, transitions to HALF_OPEN
+        clock.advance(Duration.ofSeconds(30));
+        assertTrue(cb.allowRequest("ep-1"));
+        assertEquals(State.HALF_OPEN, cb.getState("ep-1"));
+
+        // Needs 2 successes in HALF_OPEN to close
+        cb.recordSuccess("ep-1");
+        assertEquals(State.HALF_OPEN, cb.getState("ep-1"));
+        cb.recordSuccess("ep-1");
+        assertEquals(State.CLOSED, cb.getState("ep-1"));
+    }
+
+    @Test
+    void reopensIfHalfOpenProbeFails() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-02T12:00:00Z"));
+        CircuitBreaker cb = new CircuitBreaker(1, Duration.ofSeconds(10), 1, clock);
+
+        cb.recordFailure("ep-1");
+        assertEquals(State.OPEN, cb.getState("ep-1"));
+
+        clock.advance(Duration.ofSeconds(10));
+        assertTrue(cb.allowRequest("ep-1"));
+        assertEquals(State.HALF_OPEN, cb.getState("ep-1"));
+
+        cb.recordFailure("ep-1");
+        assertEquals(State.OPEN, cb.getState("ep-1"));
+        assertFalse(cb.allowRequest("ep-1"));
+    }
+}

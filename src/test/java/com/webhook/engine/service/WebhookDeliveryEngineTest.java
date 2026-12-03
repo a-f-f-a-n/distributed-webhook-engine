@@ -1,0 +1,172 @@
+package com.webhook.engine.service;
+
+import com.webhook.engine.adapter.memory.InMemoryWebhookQueueAdapter;
+import com.webhook.engine.adapter.memory.InMemoryWebhookRepositoryAdapter;
+import com.webhook.engine.domain.DeliveryResult;
+import com.webhook.engine.domain.DeliveryStatus;
+import com.webhook.engine.domain.WebhookEndpoint;
+import com.webhook.engine.domain.WebhookEvent;
+import com.webhook.engine.port.WebhookHttpClientPort;
+import com.webhook.engine.port.WebhookHttpClientPort.HttpResponse;
+import com.webhook.engine.resilience.CircuitBreaker;
+import com.webhook.engine.resilience.ExponentialBackoffJitter;
+import com.webhook.engine.resilience.TokenBucketRateLimiter;
+import com.webhook.engine.security.HmacSigner;
+import com.webhook.engine.support.MutableClock;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Map;
+import java.util.Random;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class WebhookDeliveryEngineTest {
+
+    private MutableClock clock;
+    private InMemoryWebhookRepositoryAdapter repository;
+    private InMemoryWebhookQueueAdapter queue;
+    private HmacSigner signer;
+    private TokenBucketRateLimiter rateLimiter;
+    private CircuitBreaker circuitBreaker;
+    private ExponentialBackoffJitter backoff;
+    private WebhookEndpoint endpoint;
+
+    @BeforeEach
+    void setUp() {
+        clock = new MutableClock(Instant.parse("2026-12-02T12:00:00Z"));
+        repository = new InMemoryWebhookRepositoryAdapter();
+        queue = new InMemoryWebhookQueueAdapter();
+        signer = new HmacSigner();
+        rateLimiter = new TokenBucketRateLimiter(clock);
+        circuitBreaker = new CircuitBreaker(2, Duration.ofSeconds(30), 1, clock);
+        backoff = new ExponentialBackoffJitter(Duration.ofMillis(100), Duration.ofSeconds(10), 2.0, new Random(1L));
+
+        endpoint = new WebhookEndpoint(
+                "ep-1", "tenant-1", "https://hooks.example.com/events",
+                "whsec_test_secret", true, 5, 2, clock.instant()
+        );
+        repository.saveEndpoint(endpoint);
+    }
+
+    @Test
+    void deliversWithValidHmacSignatureOn2xx() {
+        AtomicReference<Map<String, String>> capturedHeaders = new AtomicReference<>();
+        WebhookHttpClientPort httpClient = (url, body, headers) -> {
+            capturedHeaders.set(headers);
+            return new HttpResponse(200, "ok", null);
+        };
+
+        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
+                repository, queue, httpClient, signer, rateLimiter, circuitBreaker, backoff, 3, clock
+        );
+
+        WebhookEvent event = new WebhookEvent(
+                "evt-1", "ep-1", "invoice.paid", "{\"total\":42}",
+                Map.of(), 0, DeliveryStatus.PENDING, clock.instant(), null, null
+        );
+        repository.saveEvent(event);
+
+        DeliveryResult result = engine.deliver(event);
+
+        assertTrue(result.delivered());
+        assertEquals(DeliveryStatus.DELIVERED, result.resultingStatus());
+        assertNotNull(capturedHeaders.get());
+        String sig = capturedHeaders.get().get(WebhookDeliveryEngine.HEADER_SIGNATURE);
+        assertTrue(signer.verify("whsec_test_secret", sig, "{\"total\":42}", clock.instant(), Duration.ofMinutes(5)));
+        assertEquals(DeliveryStatus.DELIVERED, repository.findEventById("evt-1").orElseThrow().status());
+        assertEquals(1, repository.findAttemptsByEventId("evt-1").size());
+    }
+
+    @Test
+    void schedulesRetryAndEventuallyDeadLettersAfterMaxAttempts() {
+        WebhookHttpClientPort failingClient = (url, body, headers) -> new HttpResponse(503, "unavailable", null);
+        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
+                repository, queue, failingClient, signer, rateLimiter, circuitBreaker, backoff, 2, clock
+        );
+
+        WebhookEvent event = new WebhookEvent(
+                "evt-2", "ep-1", "invoice.failed", "{}",
+                Map.of(), 0, DeliveryStatus.PENDING, clock.instant(), null, null
+        );
+        repository.saveEvent(event);
+
+        // Attempt 1 -> RETRY_SCHEDULED
+        DeliveryResult first = engine.deliver(event);
+        assertFalse(first.delivered());
+        assertEquals(DeliveryStatus.RETRY_SCHEDULED, first.resultingStatus());
+
+        WebhookEvent afterFirst = repository.findEventById("evt-2").orElseThrow();
+        assertEquals(1, afterFirst.attemptCount());
+
+        // Attempt 2 -> DEAD_LETTER (maxAttempts = 2)
+        DeliveryResult second = engine.deliver(afterFirst);
+        assertFalse(second.delivered());
+        assertEquals(DeliveryStatus.DEAD_LETTER, second.resultingStatus());
+        assertEquals(1, queue.deadLetters().size());
+    }
+
+    @Test
+    void reschedulesWhenRateLimitExceeded() {
+        WebhookHttpClientPort okClient = (url, body, headers) -> new HttpResponse(200, "ok", null);
+        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
+                repository, queue, okClient, signer, rateLimiter, circuitBreaker, backoff, 3, clock
+        );
+
+        // Burst capacity is 2; consume both tokens
+        for (int i = 1; i <= 2; i++) {
+            WebhookEvent e = new WebhookEvent(
+                    "evt-ok-" + i, "ep-1", "ping", "{}",
+                    Map.of(), 0, DeliveryStatus.PENDING, clock.instant(), null, null
+            );
+            repository.saveEvent(e);
+            assertTrue(engine.deliver(e).delivered());
+        }
+
+        // 3rd immediate event is rate-limited (429) and rescheduled
+        WebhookEvent limited = new WebhookEvent(
+                "evt-limited", "ep-1", "ping", "{}",
+                Map.of(), 0, DeliveryStatus.PENDING, clock.instant(), null, null
+        );
+        repository.saveEvent(limited);
+        DeliveryResult result = engine.deliver(limited);
+        assertEquals(DeliveryStatus.RETRY_SCHEDULED, result.resultingStatus());
+        assertEquals(429, result.statusCode());
+    }
+
+    @Test
+    void shortCircuitsWhenCircuitBreakerIsOpen() {
+        WebhookHttpClientPort failingClient = (url, body, headers) -> new HttpResponse(500, "err", null);
+        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
+                repository, queue, failingClient, signer, rateLimiter, circuitBreaker, backoff, 5, clock
+        );
+
+        // 2 failures trip circuit breaker (threshold = 2)
+        for (int i = 1; i <= 2; i++) {
+            WebhookEvent e = new WebhookEvent(
+                    "evt-fail-" + i, "ep-1", "ping", "{}",
+                    Map.of(), 0, DeliveryStatus.PENDING, clock.instant(), null, null
+            );
+            repository.saveEvent(e);
+            engine.deliver(e);
+        }
+        assertEquals(CircuitBreaker.State.OPEN, circuitBreaker.getState("ep-1"));
+
+        // Next delivery is short-circuited without invoking HTTP client
+        WebhookEvent blocked = new WebhookEvent(
+                "evt-blocked", "ep-1", "ping", "{}",
+                Map.of(), 0, DeliveryStatus.PENDING, clock.instant(), null, null
+        );
+        repository.saveEvent(blocked);
+        DeliveryResult result = engine.deliver(blocked);
+        assertEquals(DeliveryStatus.RETRY_SCHEDULED, result.resultingStatus());
+        assertEquals(0, result.statusCode());
+        assertTrue(result.errorMessage().contains("Circuit breaker OPEN"));
+    }
+}

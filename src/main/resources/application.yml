@@ -1,0 +1,32 @@
+spring:
+  application:
+    name: distributed-webhook-engine
+
+webhook:
+  engine:
+    max-attempts: 5
+    base-backoff-ms: 500
+    max-backoff-ms: 60000
+    backoff-multiplier: 2.0
+    circuit-breaker-failure-threshold: 5
+    circuit-breaker-open-duration-ms: 30000
+    circuit-breaker-half-open-success-threshold: 2
+    http-connect-timeout-ms: 3000
+    http-request-timeout-ms: 5000
+    poll-interval-ms: 200
+  aws:
+    enabled: false
+    region: us-east-1
+    sqs:
+      queue-url: ""
+      dlq-url: ""
+    dynamodb:
+      endpoints-table: webhook_endpoints
+      events-table: webhook_events
+      attempts-table: webhook_delivery_attempts
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics

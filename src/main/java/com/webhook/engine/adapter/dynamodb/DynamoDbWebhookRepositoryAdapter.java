@@ -1,0 +1,191 @@
+package com.webhook.engine.adapter.dynamodb;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.webhook.engine.domain.DeliveryAttempt;
+import com.webhook.engine.domain.DeliveryStatus;
+import com.webhook.engine.domain.WebhookEndpoint;
+import com.webhook.engine.domain.WebhookEvent;
+import com.webhook.engine.port.WebhookRepositoryPort;
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
+import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
+import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.QueryRequest;
+import software.amazon.awssdk.services.dynamodb.model.QueryResponse;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+
+public class DynamoDbWebhookRepositoryAdapter implements WebhookRepositoryPort {
+
+    private final DynamoDbClient dynamoDbClient;
+    private final ObjectMapper objectMapper;
+    private final String endpointsTable;
+    private final String eventsTable;
+    private final String attemptsTable;
+
+    public DynamoDbWebhookRepositoryAdapter(
+            DynamoDbClient dynamoDbClient,
+            ObjectMapper objectMapper,
+            String endpointsTable,
+            String eventsTable,
+            String attemptsTable) {
+        this.dynamoDbClient = Objects.requireNonNull(dynamoDbClient, "dynamoDbClient must not be null");
+        this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper must not be null");
+        this.endpointsTable = Objects.requireNonNull(endpointsTable, "endpointsTable must not be null");
+        this.eventsTable = Objects.requireNonNull(eventsTable, "eventsTable must not be null");
+        this.attemptsTable = Objects.requireNonNull(attemptsTable, "attemptsTable must not be null");
+    }
+
+    @Override
+    public void saveEndpoint(WebhookEndpoint endpoint) {
+        Map<String, AttributeValue> item = new HashMap<>();
+        item.put("id", AttributeValue.fromS(endpoint.id()));
+        item.put("tenantId", AttributeValue.fromS(endpoint.tenantId()));
+        item.put("targetUrl", AttributeValue.fromS(endpoint.targetUrl()));
+        item.put("signingSecret", AttributeValue.fromS(endpoint.signingSecret()));
+        item.put("enabled", AttributeValue.fromBool(endpoint.enabled()));
+        item.put("maxRequestsPerSecond", AttributeValue.fromN(Integer.toString(endpoint.maxRequestsPerSecond())));
+        item.put("burstCapacity", AttributeValue.fromN(Integer.toString(endpoint.burstCapacity())));
+        item.put("createdAt", AttributeValue.fromS(endpoint.createdAt().toString()));
+
+        dynamoDbClient.putItem(PutItemRequest.builder()
+                .tableName(endpointsTable)
+                .item(item)
+                .build());
+    }
+
+    @Override
+    public Optional<WebhookEndpoint> findEndpointById(String endpointId) {
+        GetItemResponse response = dynamoDbClient.getItem(GetItemRequest.builder()
+                .tableName(endpointsTable)
+                .key(Map.of("id", AttributeValue.fromS(endpointId)))
+                .build());
+        if (!response.hasItem() || response.item().isEmpty()) {
+            return Optional.empty();
+        }
+        Map<String, AttributeValue> item = response.item();
+        return Optional.of(new WebhookEndpoint(
+                item.get("id").s(),
+                item.get("tenantId").s(),
+                item.get("targetUrl").s(),
+                item.get("signingSecret").s(),
+                Boolean.TRUE.equals(item.get("enabled").bool()),
+                Integer.parseInt(item.get("maxRequestsPerSecond").n()),
+                Integer.parseInt(item.get("burstCapacity").n()),
+                Instant.parse(item.get("createdAt").s())
+        ));
+    }
+
+    @Override
+    public void saveEvent(WebhookEvent event) {
+        Map<String, AttributeValue> item = new HashMap<>();
+        item.put("eventId", AttributeValue.fromS(event.eventId()));
+        item.put("endpointId", AttributeValue.fromS(event.endpointId()));
+        item.put("eventType", AttributeValue.fromS(event.eventType()));
+        item.put("payload", AttributeValue.fromS(event.payload()));
+        item.put("headers", AttributeValue.fromS(serializeHeaders(event.headers())));
+        item.put("attemptCount", AttributeValue.fromN(Integer.toString(event.attemptCount())));
+        item.put("status", AttributeValue.fromS(event.status().name()));
+        item.put("createdAt", AttributeValue.fromS(event.createdAt().toString()));
+        if (event.nextAttemptAt() != null) {
+            item.put("nextAttemptAt", AttributeValue.fromS(event.nextAttemptAt().toString()));
+        }
+        if (event.lastError() != null) {
+            item.put("lastError", AttributeValue.fromS(event.lastError()));
+        }
+
+        dynamoDbClient.putItem(PutItemRequest.builder()
+                .tableName(eventsTable)
+                .item(item)
+                .build());
+    }
+
+    @Override
+    public Optional<WebhookEvent> findEventById(String eventId) {
+        GetItemResponse response = dynamoDbClient.getItem(GetItemRequest.builder()
+                .tableName(eventsTable)
+                .key(Map.of("eventId", AttributeValue.fromS(eventId)))
+                .build());
+        if (!response.hasItem() || response.item().isEmpty()) {
+            return Optional.empty();
+        }
+        Map<String, AttributeValue> item = response.item();
+        return Optional.of(new WebhookEvent(
+                item.get("eventId").s(),
+                item.get("endpointId").s(),
+                item.get("eventType").s(),
+                item.get("payload").s(),
+                deserializeHeaders(item.get("headers").s()),
+                Integer.parseInt(item.get("attemptCount").n()),
+                DeliveryStatus.valueOf(item.get("status").s()),
+                Instant.parse(item.get("createdAt").s()),
+                item.containsKey("nextAttemptAt") ? Instant.parse(item.get("nextAttemptAt").s()) : null,
+                item.containsKey("lastError") ? item.get("lastError").s() : null
+        ));
+    }
+
+    @Override
+    public void recordAttempt(DeliveryAttempt attempt) {
+        Map<String, AttributeValue> item = new HashMap<>();
+        item.put("eventId", AttributeValue.fromS(attempt.eventId()));
+        item.put("attemptNumber", AttributeValue.fromN(Integer.toString(attempt.attemptNumber())));
+        item.put("httpStatusCode", AttributeValue.fromN(Integer.toString(attempt.httpStatusCode())));
+        item.put("success", AttributeValue.fromBool(attempt.success()));
+        item.put("latencyMs", AttributeValue.fromN(Long.toString(attempt.latency().toMillis())));
+        item.put("attemptedAt", AttributeValue.fromS(attempt.attemptedAt().toString()));
+        if (attempt.errorMessage() != null) {
+            item.put("errorMessage", AttributeValue.fromS(attempt.errorMessage()));
+        }
+
+        dynamoDbClient.putItem(PutItemRequest.builder()
+                .tableName(attemptsTable)
+                .item(item)
+                .build());
+    }
+
+    @Override
+    public List<DeliveryAttempt> findAttemptsByEventId(String eventId) {
+        QueryResponse response = dynamoDbClient.query(QueryRequest.builder()
+                .tableName(attemptsTable)
+                .keyConditionExpression("eventId = :eid")
+                .expressionAttributeValues(Map.of(":eid", AttributeValue.fromS(eventId)))
+                .build());
+
+        return response.items().stream()
+                .map(item -> new DeliveryAttempt(
+                        item.get("eventId").s(),
+                        Integer.parseInt(item.get("attemptNumber").n()),
+                        Integer.parseInt(item.get("httpStatusCode").n()),
+                        Boolean.TRUE.equals(item.get("success").bool()),
+                        item.containsKey("errorMessage") ? item.get("errorMessage").s() : null,
+                        Duration.ofMillis(Long.parseLong(item.get("latencyMs").n())),
+                        Instant.parse(item.get("attemptedAt").s())
+                ))
+                .toList();
+    }
+
+    private String serializeHeaders(Map<String, String> headers) {
+        try {
+            return objectMapper.writeValueAsString(headers);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Failed to serialize headers", e);
+        }
+    }
+
+    private Map<String, String> deserializeHeaders(String json) {
+        try {
+            return objectMapper.readValue(json, new TypeReference<>() {});
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Failed to deserialize headers", e);
+        }
+    }
+}
