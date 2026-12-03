@@ -44,7 +44,11 @@ class PostgresOutboxIntegrationTest {
         Flyway.configure().dataSource(ds).locations("classpath:db/migration").load().migrate();
 
         clock = new MutableClock(Instant.parse("2026-12-03T12:00:00Z"));
-        adapter = new PostgresWebhookRepositoryAdapter(new JdbcTemplate(ds), new ObjectMapper(), clock);
+        adapter = new PostgresWebhookRepositoryAdapter(
+                new JdbcTemplate(ds),
+                new ObjectMapper().registerModule(new com.fasterxml.jackson.datatype.jsr310.JavaTimeModule()),
+                clock
+        );
     }
 
     @Test
@@ -103,7 +107,11 @@ class PostgresOutboxIntegrationTest {
                 POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
         var txTemplate = new org.springframework.transaction.support.TransactionTemplate(
                 new org.springframework.jdbc.datasource.DataSourceTransactionManager(ds));
-        var txAdapter = new PostgresWebhookRepositoryAdapter(new org.springframework.jdbc.core.JdbcTemplate(ds), new ObjectMapper(), clock);
+        var txAdapter = new PostgresWebhookRepositoryAdapter(
+                new org.springframework.jdbc.core.JdbcTemplate(ds),
+                new ObjectMapper().registerModule(new com.fasterxml.jackson.datatype.jsr310.JavaTimeModule()),
+                clock
+        );
 
         WebhookEndpoint ep = new WebhookEndpoint(
                 "pg-ep-rb", "tenant-rb", "https://example.com/rb", "enc:v1:secret",

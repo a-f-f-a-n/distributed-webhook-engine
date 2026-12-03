@@ -177,6 +177,7 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
                     replay_generation = ?,
                     version = ?,
                     status = ?,
+                    generation_started_at = ?,
                     next_attempt_at = ?,
                     last_error = ?,
                     delivery_lease_until = NULL
@@ -188,6 +189,7 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
                 next.replayGeneration(),
                 next.version(),
                 next.status().name(),
+                Timestamp.from(next.generationStartedAt()),
                 next.nextAttemptAt() != null ? Timestamp.from(next.nextAttemptAt()) : null,
                 next.lastError(),
                 expectedCurrent.eventId(),
@@ -200,7 +202,7 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
     @Override
     public Optional<WebhookEvent> findEventById(String eventId) {
         List<WebhookEvent> results = jdbc.query(
-                "SELECT event_id, endpoint_id, event_type, payload, headers_json, attempt_count, replay_generation, version, status, created_at, next_attempt_at, last_error FROM webhook_events WHERE event_id = ?",
+                "SELECT event_id, endpoint_id, event_type, payload, headers_json, attempt_count, replay_generation, version, status, created_at, generation_started_at, next_attempt_at, last_error FROM webhook_events WHERE event_id = ?",
                 eventMapper(),
                 eventId
         );
@@ -210,7 +212,7 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
     @Override
     public List<WebhookEvent> findEventsByStatus(DeliveryStatus status) {
         return jdbc.query(
-                "SELECT event_id, endpoint_id, event_type, payload, headers_json, attempt_count, replay_generation, version, status, created_at, next_attempt_at, last_error FROM webhook_events WHERE status = ?",
+                "SELECT event_id, endpoint_id, event_type, payload, headers_json, attempt_count, replay_generation, version, status, created_at, generation_started_at, next_attempt_at, last_error FROM webhook_events WHERE status = ?",
                 eventMapper(),
                 status.name()
         );
