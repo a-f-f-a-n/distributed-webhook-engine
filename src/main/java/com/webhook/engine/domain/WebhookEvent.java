@@ -109,4 +109,12 @@ public record WebhookEvent(
                 DeliveryStatus.PENDING, createdAt, replayedAt, null, null
         );
     }
+
+    public WebhookEvent withLeaseClaim() {
+        return new WebhookEvent(
+                eventId, endpointId, eventType, payload, headers,
+                attemptCount, replayGeneration, version + 1,
+                status, createdAt, generationStartedAt, nextAttemptAt, lastError
+        );
+    }
 }

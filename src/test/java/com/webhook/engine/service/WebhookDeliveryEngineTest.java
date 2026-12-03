@@ -373,22 +373,46 @@ class WebhookDeliveryEngineTest {
         repository.saveEvent(v0);
 
         // Pre-claim lease simulates another worker currently executing HTTP POST -> shouldAcknowledge is false
-        assertTrue(repository.tryClaimForDelivery("evt-lease", 0, 0L, clock.instant(), clock.instant().plusSeconds(30)));
+        assertTrue(repository.tryClaimForDelivery(v0, clock.instant(), clock.instant().plusSeconds(30)).isPresent());
         DeliveryResult skipped = engine.deliver(v0);
         assertEquals(0, httpCalls.get());
         assertFalse(skipped.shouldAcknowledge());
 
-        // Advance past lease expiry, update DB to version 1 (simulating progress), send stale v0 -> ignored & acked
+        // Advance past lease expiry, update DB to version 2 (simulating progress after claim), send stale v0 -> ignored & acked
         clock.advance(Duration.ofSeconds(31));
-        WebhookEvent v1 = v0.withRetry(1, clock.instant(), "http 503");
-        repository.saveEvent(v1);
+        WebhookEvent v2 = v0.withLeaseClaim().withRetry(1, clock.instant(), "http 503");
+        repository.saveEvent(v2);
         DeliveryResult staleResult = engine.deliver(v0);
         assertEquals(0, httpCalls.get());
         assertTrue(staleResult.shouldAcknowledge());
 
-        // Delivering current v1 succeeds
-        assertTrue(engine.deliver(v1).delivered());
+        // Delivering current v2 succeeds
+        assertTrue(engine.deliver(v2).delivered());
         assertEquals(1, httpCalls.get());
+    }
+
+    @Test
+    void expiredWorkerWithStaleFencingTokenCannotRecordAttemptOrOverwriteState() {
+        WebhookEvent v0 = new WebhookEvent(
+                "evt-fence", "ep-1", "ping", "{}", Map.of(), 0, 0, 0L,
+                DeliveryStatus.PENDING, clock.instant(), null, null
+        );
+        repository.saveEvent(v0);
+
+        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
+                repository, queue,
+                (url, body, headers) -> {
+                    // Simulate slow HTTP call during which another worker acquires a new claim and delivers
+                    WebhookEvent current = repository.findEventById("evt-fence").orElseThrow();
+                    repository.saveEvent(current.withLeaseClaim().withDelivered());
+                    return new HttpResponse(200, "ok", null);
+                },
+                signer, rateLimiter, circuitBreaker, backoff, 3, clock
+        );
+
+        DeliveryResult result = engine.deliver(v0);
+        assertFalse(result.shouldAcknowledge());
+        assertTrue(repository.findAttemptsByEventId("evt-fence").isEmpty());
     }
 
     @Test

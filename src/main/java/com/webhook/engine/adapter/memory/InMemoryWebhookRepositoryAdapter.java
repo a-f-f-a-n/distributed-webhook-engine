@@ -36,29 +36,28 @@ public class InMemoryWebhookRepositoryAdapter implements WebhookRepositoryPort {
     }
 
     @Override
-    public boolean tryClaimForDelivery(
-            String eventId,
-            int expectedReplayGeneration,
-            long expectedVersion,
+    public Optional<WebhookEvent> tryClaimForDelivery(
+            WebhookEvent expected,
             java.time.Instant now,
             java.time.Instant leaseUntil) {
-        final boolean[] claimed = {false};
-        events.computeIfPresent(eventId, (id, current) -> {
+        final WebhookEvent[] claimed = {null};
+        events.computeIfPresent(expected.eventId(), (id, current) -> {
             if (current.status() == DeliveryStatus.DELIVERED || current.status() == DeliveryStatus.DEAD_LETTER) {
                 return current;
             }
-            if (current.replayGeneration() != expectedReplayGeneration || current.version() != expectedVersion) {
+            if (current.replayGeneration() != expected.replayGeneration() || current.version() != expected.version()) {
                 return current;
             }
-            java.time.Instant activeLease = deliveryLeases.get(eventId);
+            java.time.Instant activeLease = deliveryLeases.get(expected.eventId());
             if (activeLease != null && activeLease.isAfter(now)) {
                 return current;
             }
-            deliveryLeases.put(eventId, leaseUntil);
-            claimed[0] = true;
-            return current;
+            deliveryLeases.put(expected.eventId(), leaseUntil);
+            WebhookEvent fenced = current.withLeaseClaim();
+            claimed[0] = fenced;
+            return fenced;
         });
-        return claimed[0];
+        return Optional.ofNullable(claimed[0]);
     }
 
     @Override

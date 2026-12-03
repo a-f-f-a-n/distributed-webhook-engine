@@ -185,31 +185,30 @@ public class DynamoDbWebhookRepositoryAdapter implements WebhookRepositoryPort {
     }
 
     @Override
-    public boolean tryClaimForDelivery(
-            String eventId,
-            int expectedReplayGeneration,
-            long expectedVersion,
+    public Optional<WebhookEvent> tryClaimForDelivery(
+            WebhookEvent expected,
             Instant now,
             Instant leaseUntil) {
         try {
             dynamoDbClient.updateItem(software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest.builder()
                     .tableName(eventsTable)
-                    .key(Map.of("eventId", AttributeValue.fromS(eventId)))
-                    .updateExpression("SET deliveryLeaseUntil = :lease")
+                    .key(Map.of("eventId", AttributeValue.fromS(expected.eventId())))
+                    .updateExpression("SET deliveryLeaseUntil = :lease, version = version + :one")
                     .conditionExpression("replayGeneration = :gen AND version = :ver AND (#st = :pending OR #st = :retry) AND (attribute_not_exists(deliveryLeaseUntil) OR deliveryLeaseUntil <= :now)")
                     .expressionAttributeNames(Map.of("#st", "status"))
                     .expressionAttributeValues(Map.of(
                             ":lease", AttributeValue.fromS(leaseUntil.toString()),
-                            ":gen", AttributeValue.fromN(Integer.toString(expectedReplayGeneration)),
-                            ":ver", AttributeValue.fromN(Long.toString(expectedVersion)),
+                            ":one", AttributeValue.fromN("1"),
+                            ":gen", AttributeValue.fromN(Integer.toString(expected.replayGeneration())),
+                            ":ver", AttributeValue.fromN(Long.toString(expected.version())),
                             ":pending", AttributeValue.fromS(DeliveryStatus.PENDING.name()),
                             ":retry", AttributeValue.fromS(DeliveryStatus.RETRY_SCHEDULED.name()),
                             ":now", AttributeValue.fromS(now.toString())
                     ))
                     .build());
-            return true;
+            return Optional.of(expected.withLeaseClaim());
         } catch (software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException e) {
-            return false;
+            return Optional.empty();
         }
     }
 

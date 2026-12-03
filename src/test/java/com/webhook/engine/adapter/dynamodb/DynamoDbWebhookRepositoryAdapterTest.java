@@ -138,8 +138,14 @@ class DynamoDbWebhookRepositoryAdapterTest {
                 .thenThrow(software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException.builder().message("claimed").build());
 
         Instant now = Instant.parse("2026-12-02T12:00:00Z");
-        assertTrue(adapter.tryClaimForDelivery("evt-1", 0, 1L, now, now.plusSeconds(30)));
-        org.junit.jupiter.api.Assertions.assertFalse(
-                adapter.tryClaimForDelivery("evt-1", 0, 1L, now, now.plusSeconds(30)));
+        WebhookEvent event = new WebhookEvent(
+                "evt-1", "ep-1", "ping", "{}", Map.of(), 0, 0, 1L,
+                DeliveryStatus.PENDING, now, now, null, null
+        );
+        Optional<WebhookEvent> claimed = adapter.tryClaimForDelivery(event, now, now.plusSeconds(30));
+        assertTrue(claimed.isPresent());
+        assertEquals(2L, claimed.get().version());
+        org.junit.jupiter.api.Assertions.assertTrue(
+                adapter.tryClaimForDelivery(event, now, now.plusSeconds(30)).isEmpty());
     }
 }

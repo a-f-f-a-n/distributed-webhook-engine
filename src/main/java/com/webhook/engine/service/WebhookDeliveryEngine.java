@@ -254,39 +254,39 @@ public class WebhookDeliveryEngine {
                     ? DeliveryResult.success(200)
                     : DeliveryResult.deadLettered(0, current.lastError());
         }
-        if (incoming.replayGeneration() < current.replayGeneration() || incoming.version() < current.version()) {
-            log.debug("Skipping stale message for event {} (incoming gen/ver={}/{} < current {}/{})",
-                    current.eventId(), incoming.replayGeneration(), incoming.version(),
-                    current.replayGeneration(), current.version());
+        Instant now = clock.instant();
+        if (incoming.replayGeneration() < current.replayGeneration() || incoming.attemptCount() < current.attemptCount()) {
+            log.debug("Skipping stale message for event {} (incoming gen/attempt={}/{} < current {}/{})",
+                    current.eventId(), incoming.replayGeneration(), incoming.attemptCount(),
+                    current.replayGeneration(), current.attemptCount());
             return DeliveryResult.retryScheduled(0, "Stale message ignored");
         }
 
-        Instant now = clock.instant();
         if (current.nextAttemptAt() != null && current.nextAttemptAt().isAfter(now)) {
             return DeliveryResult.deferred("Not yet due for retry");
         }
 
-        if (!repository.tryClaimForDelivery(
-                current.eventId(), current.replayGeneration(), current.version(), now, now.plusSeconds(30))) {
+        WebhookEvent claimed = repository.tryClaimForDelivery(current, now, now.plusSeconds(30)).orElse(null);
+        if (claimed == null) {
             log.debug("Event {} already claimed by another worker; leaving unacknowledged for recovery", current.eventId());
             return DeliveryResult.deferred("Delivery already claimed");
         }
 
-        WebhookEndpoint endpoint = resolveEndpoint(current.endpointId()).orElse(null);
+        WebhookEndpoint endpoint = resolveEndpoint(claimed.endpointId()).orElse(null);
         if (endpoint == null || !endpoint.enabled()) {
             String reason = endpoint == null ? "Endpoint not found" : "Endpoint disabled";
-            WebhookEvent dead = current.withDeadLetter(current.attemptCount(), reason);
-            if (transitionWithOutbox(current, dead, OutboxPort.Destination.DLQ, 0)) {
+            WebhookEvent dead = claimed.withDeadLetter(claimed.attemptCount(), reason);
+            if (transitionWithOutbox(claimed, dead, OutboxPort.Destination.DLQ, 0)) {
                 dlqCounter.increment();
             }
             return DeliveryResult.deadLettered(0, reason);
         }
 
-        Duration age = Duration.between(current.generationStartedAt(), now);
+        Duration age = Duration.between(claimed.generationStartedAt(), now);
         if (age.compareTo(Duration.ofHours(24)) >= 0) {
             String reason = "Max event age (24h) exceeded";
-            WebhookEvent dead = current.withDeadLetter(current.attemptCount(), reason);
-            if (transitionWithOutbox(current, dead, OutboxPort.Destination.DLQ, 0)) {
+            WebhookEvent dead = claimed.withDeadLetter(claimed.attemptCount(), reason);
+            if (transitionWithOutbox(claimed, dead, OutboxPort.Destination.DLQ, 0)) {
                 dlqCounter.increment();
             }
             return DeliveryResult.deadLettered(0, reason);
@@ -294,7 +294,7 @@ public class WebhookDeliveryEngine {
 
         if (!circuitBreaker.allowRequest(endpoint.id())) {
             circuitOpenCounter.increment();
-            return scheduleRetryOrDeadLetter(current, 0, "Circuit breaker OPEN for endpoint " + endpoint.id(), false);
+            return scheduleRetryOrDeadLetter(claimed, 0, "Circuit breaker OPEN for endpoint " + endpoint.id(), false, null);
         }
 
         boolean probeCompleted = false;
@@ -302,75 +302,86 @@ public class WebhookDeliveryEngine {
             if (!rateLimiter.tryAcquire(endpoint.id(), endpoint.burstCapacity(), endpoint.maxRequestsPerSecond())) {
                 rateLimitedCounter.increment();
                 Duration delay = Duration.ofSeconds(1);
-                WebhookEvent rescheduled = current.withRetry(current.attemptCount(), now.plus(delay), "Rate limit exceeded");
-                transitionWithOutbox(current, rescheduled, OutboxPort.Destination.MAIN, (int) delay.toSeconds());
+                WebhookEvent rescheduled = claimed.withRetry(claimed.attemptCount(), now.plus(delay), "Rate limit exceeded");
+                transitionWithOutbox(claimed, rescheduled, OutboxPort.Destination.MAIN, (int) delay.toSeconds());
                 return DeliveryResult.retryScheduled(429, "Rate limit exceeded");
             }
 
             String plaintextSecret = secretEncryptor != null
                     ? secretEncryptor.decrypt(endpoint.signingSecret())
                     : endpoint.signingSecret();
-            String signature = hmacSigner.sign(plaintextSecret, now, current.payload());
+            String signature = hmacSigner.sign(plaintextSecret, now, claimed.payload());
 
             Map<String, String> headers = new HashMap<>();
-            current.headers().forEach((k, v) -> {
+            claimed.headers().forEach((k, v) -> {
                 if (k != null && !k.toLowerCase().startsWith("x-webhook-")) {
                     headers.put(k, v);
                 }
             });
             headers.put(HEADER_SIGNATURE, signature);
-            headers.put(HEADER_EVENT_ID, current.eventId());
-            headers.put(HEADER_EVENT_TYPE, current.eventType());
+            headers.put(HEADER_EVENT_ID, claimed.eventId());
+            headers.put(HEADER_EVENT_TYPE, claimed.eventType());
             headers.put(HEADER_TIMESTAMP, Long.toString(now.getEpochSecond()));
 
             long startNanos = System.nanoTime();
-            HttpResponse response = httpClient.post(endpoint.targetUrl(), current.payload(), headers);
+            HttpResponse response = httpClient.post(endpoint.targetUrl(), claimed.payload(), headers);
             long elapsedNanos = System.nanoTime() - startNanos;
             Duration latency = Duration.ofNanos(elapsedNanos);
             deliveryTimer.record(elapsedNanos, TimeUnit.NANOSECONDS);
 
-            int nextAttemptNumber = current.attemptCount() + 1;
+            int nextAttemptNumber = claimed.attemptCount() + 1;
             boolean success = response.is2xx();
             String error = success ? null : (response.errorMessage() != null
                     ? response.errorMessage()
                     : "HTTP " + response.statusCode());
 
-            repository.recordAttempt(new DeliveryAttempt(
-                    current.eventId(),
-                    current.replayGeneration(),
+            DeliveryAttempt attempt = new DeliveryAttempt(
+                    claimed.eventId(),
+                    claimed.replayGeneration(),
                     nextAttemptNumber,
                     response.statusCode(),
                     success,
                     error,
                     latency,
                     now
-            ));
+            );
 
             if (success) {
+                WebhookEvent delivered = claimed.withDelivered();
+                if (!repository.transitionEventState(claimed, delivered)) {
+                    log.warn("Stale delivery lease for event {} (version {}); skipping delivered transition", claimed.eventId(), claimed.version());
+                    return DeliveryResult.deferred("Delivery lease expired");
+                }
+                repository.recordAttempt(attempt);
                 successCounter.increment();
                 circuitBreaker.recordSuccess(endpoint.id());
                 probeCompleted = true;
-                WebhookEvent delivered = current.withDelivered();
-                repository.transitionEventState(current, delivered);
-                log.debug("Delivered webhook event {} to {} on attempt {}", current.eventId(), endpoint.targetUrl(), nextAttemptNumber);
+                log.debug("Delivered webhook event {} to {} on attempt {}", claimed.eventId(), endpoint.targetUrl(), nextAttemptNumber);
                 return DeliveryResult.success(response.statusCode());
             }
 
-            failureCounter.increment();
             if (!isRetryableStatus(response.statusCode())) {
+                WebhookEvent dead = claimed.withDeadLetter(nextAttemptNumber, "Permanent failure: " + error);
+                if (!transitionWithOutbox(claimed, dead, OutboxPort.Destination.DLQ, 0)) {
+                    log.warn("Stale delivery lease for event {} (version {}); skipping permanent failure transition", claimed.eventId(), claimed.version());
+                    return DeliveryResult.deferred("Delivery lease expired");
+                }
+                repository.recordAttempt(attempt);
+                failureCounter.increment();
+                dlqCounter.increment();
                 circuitBreaker.recordSuccess(endpoint.id());
                 probeCompleted = true;
-                WebhookEvent dead = current.withDeadLetter(nextAttemptNumber, "Permanent failure: " + error);
-                if (transitionWithOutbox(current, dead, OutboxPort.Destination.DLQ, 0)) {
-                    dlqCounter.increment();
-                }
-                log.warn("Permanent HTTP {} for event {}; moved directly to DLQ", response.statusCode(), current.eventId());
+                log.warn("Permanent HTTP {} for event {}; moved directly to DLQ", response.statusCode(), claimed.eventId());
                 return DeliveryResult.deadLettered(response.statusCode(), error);
             }
 
-            circuitBreaker.recordFailure(endpoint.id());
-            probeCompleted = true;
-            return scheduleRetryOrDeadLetter(current, response.statusCode(), error, true);
+            DeliveryResult retryResult = scheduleRetryOrDeadLetter(claimed, response.statusCode(), error, true, attempt);
+            if (!"Delivery lease expired".equals(retryResult.errorMessage())) {
+                failureCounter.increment();
+                circuitBreaker.recordFailure(endpoint.id());
+                probeCompleted = true;
+            }
+            return retryResult;
         } finally {
             if (!probeCompleted) {
                 circuitBreaker.releaseProbe(endpoint.id());
@@ -385,23 +396,38 @@ public class WebhookDeliveryEngine {
         return statusCode >= 500 && statusCode < 600;
     }
 
-    private DeliveryResult scheduleRetryOrDeadLetter(WebhookEvent event, int statusCode, String error, boolean incrementAttempt) {
+    private DeliveryResult scheduleRetryOrDeadLetter(
+            WebhookEvent event,
+            int statusCode,
+            String error,
+            boolean incrementAttempt,
+            DeliveryAttempt attempt) {
         int nextAttemptCount = incrementAttempt ? event.attemptCount() + 1 : event.attemptCount();
         if (nextAttemptCount >= maxAttempts) {
             WebhookEvent dead = event.withDeadLetter(nextAttemptCount, error);
-            if (transitionWithOutbox(event, dead, OutboxPort.Destination.DLQ, 0)) {
-                dlqCounter.increment();
-                log.warn("Moved webhook event {} to DLQ after {} attempts: {}", event.eventId(), nextAttemptCount, error);
+            if (!transitionWithOutbox(event, dead, OutboxPort.Destination.DLQ, 0)) {
+                log.warn("Stale delivery lease for event {} (version {}); skipping DLQ transition", event.eventId(), event.version());
+                return DeliveryResult.deferred("Delivery lease expired");
             }
+            if (attempt != null) {
+                repository.recordAttempt(attempt);
+            }
+            dlqCounter.increment();
+            log.warn("Moved webhook event {} to DLQ after {} attempts: {}", event.eventId(), nextAttemptCount, error);
             return DeliveryResult.deadLettered(statusCode, error);
         }
 
         Duration delay = backoff.nextDelay(nextAttemptCount - 1 < 0 ? 0 : nextAttemptCount - 1);
         Instant nextAttemptAt = clock.instant().plus(delay);
         WebhookEvent retryEvent = event.withRetry(nextAttemptCount, nextAttemptAt, error);
-        if (transitionWithOutbox(event, retryEvent, OutboxPort.Destination.MAIN, (int) delay.toSeconds())) {
-            log.info("Scheduled retry {} for webhook event {} in {} ms: {}", nextAttemptCount, event.eventId(), delay.toMillis(), error);
+        if (!transitionWithOutbox(event, retryEvent, OutboxPort.Destination.MAIN, (int) delay.toSeconds())) {
+            log.warn("Stale delivery lease for event {} (version {}); skipping retry transition", event.eventId(), event.version());
+            return DeliveryResult.deferred("Delivery lease expired");
         }
+        if (attempt != null) {
+            repository.recordAttempt(attempt);
+        }
+        log.info("Scheduled retry {} for webhook event {} in {} ms: {}", nextAttemptCount, event.eventId(), delay.toMillis(), error);
         return DeliveryResult.retryScheduled(statusCode, error);
     }
 

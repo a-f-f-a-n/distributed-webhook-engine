@@ -56,13 +56,11 @@ public interface WebhookRepositoryPort {
         return true;
     }
 
-    default boolean tryClaimForDelivery(
-            String eventId,
-            int expectedReplayGeneration,
-            long expectedVersion,
+    default Optional<WebhookEvent> tryClaimForDelivery(
+            WebhookEvent current,
             java.time.Instant now,
             java.time.Instant leaseUntil) {
-        return true;
+        return Optional.of(current.withLeaseClaim());
     }
 
     Optional<WebhookEvent> findEventById(String eventId);

@@ -127,15 +127,14 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
     }
 
     @Override
-    public boolean tryClaimForDelivery(
-            String eventId,
-            int expectedReplayGeneration,
-            long expectedVersion,
+    public Optional<WebhookEvent> tryClaimForDelivery(
+            WebhookEvent expected,
             Instant now,
             Instant leaseUntil) {
         int updated = jdbc.update("""
                 UPDATE webhook_events
-                SET delivery_lease_until = ?
+                SET delivery_lease_until = ?,
+                    version = version + 1
                 WHERE event_id = ?
                   AND replay_generation = ?
                   AND version = ?
@@ -143,12 +142,12 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
                   AND (delivery_lease_until IS NULL OR delivery_lease_until <= ?)
                 """,
                 Timestamp.from(leaseUntil),
-                eventId,
-                expectedReplayGeneration,
-                expectedVersion,
+                expected.eventId(),
+                expected.replayGeneration(),
+                expected.version(),
                 Timestamp.from(now)
         );
-        return updated > 0;
+        return updated > 0 ? Optional.of(expected.withLeaseClaim()) : Optional.empty();
     }
 
     @Override
