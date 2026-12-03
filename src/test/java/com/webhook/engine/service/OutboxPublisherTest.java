@@ -79,5 +79,9 @@ class OutboxPublisherTest {
             clock.advance(Duration.ofSeconds(120));
         }
         assertEquals(0, outbox.pendingCount());
+        assertEquals(1L, outbox.countByStatus("FAILED"));
+        assertEquals(1, outbox.replayFailedOutbox());
+        assertEquals(0L, outbox.countByStatus("FAILED"));
+        assertEquals(1L, outbox.countByStatus("PENDING"));
     }
 }

@@ -22,6 +22,7 @@ public class InMemoryOutboxAdapter implements OutboxPort {
         final int delaySeconds;
         final WebhookEvent event;
         boolean sent = false;
+        boolean dead = false;
         int attempts = 0;
         Instant availableAt;
         Instant lockedUntil;
@@ -97,8 +98,36 @@ public class InMemoryOutboxAdapter implements OutboxPort {
         RecordEntry e = store.get(outboxId);
         if (e != null) {
             e.sent = true;
+            e.dead = true;
             e.lockedUntil = null;
         }
+    }
+
+    @Override
+    public synchronized int replayFailedOutbox() {
+        Instant now = clock.instant();
+        int replayed = 0;
+        for (RecordEntry e : store.values()) {
+            if (e.dead) {
+                e.dead = false;
+                e.sent = false;
+                e.attempts = 0;
+                e.availableAt = now;
+                e.lockedUntil = null;
+                replayed++;
+            }
+        }
+        return replayed;
+    }
+
+    @Override
+    public synchronized long countByStatus(String status) {
+        return switch (status) {
+            case "PENDING" -> store.values().stream().filter(e -> !e.sent && !e.dead).count();
+            case "FAILED" -> store.values().stream().filter(e -> e.dead).count();
+            case "SENT" -> store.values().stream().filter(e -> e.sent && !e.dead).count();
+            default -> 0L;
+        };
     }
 
     public synchronized int pendingCount() {

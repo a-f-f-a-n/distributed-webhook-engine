@@ -362,6 +362,24 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
         jdbc.update("UPDATE webhook_outbox SET status = 'FAILED', locked_until = NULL WHERE id = ?", outboxId);
     }
 
+    @Override
+    public int replayFailedOutbox() {
+        return jdbc.update(
+                "UPDATE webhook_outbox SET status = 'PENDING', attempts = 0, available_at = ?, locked_until = NULL WHERE status = 'FAILED'",
+                Timestamp.from(clock.instant())
+        );
+    }
+
+    @Override
+    public long countByStatus(String status) {
+        Long count = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM webhook_outbox WHERE status = ?",
+                Long.class,
+                status
+        );
+        return count != null ? count : 0L;
+    }
+
     private RowMapper<WebhookEndpoint> endpointMapper() {
         return (rs, rowNum) -> new WebhookEndpoint(
                 rs.getString("id"),

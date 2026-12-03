@@ -99,6 +99,16 @@ class PostgresOutboxIntegrationTest {
         assertEquals(1, reclaimed.size());
         adapter.markSent(reclaimed.getFirst().id());
         assertTrue(adapter.claimBatch(10, Duration.ofSeconds(30)).isEmpty());
+
+        // Failed outbox recovery: markDead -> count FAILED -> replayFailedOutbox -> reclaimable
+        adapter.append(Destination.MAIN, 0, pending);
+        var failedClaim = adapter.claimBatch(10, Duration.ofSeconds(30));
+        assertEquals(1, failedClaim.size());
+        adapter.markDead(failedClaim.getFirst().id());
+        assertEquals(1L, adapter.countByStatus("FAILED"));
+        assertEquals(1, adapter.replayFailedOutbox());
+        assertEquals(0L, adapter.countByStatus("FAILED"));
+        assertEquals(1, adapter.claimBatch(10, Duration.ofSeconds(30)).size());
     }
 
     @Test

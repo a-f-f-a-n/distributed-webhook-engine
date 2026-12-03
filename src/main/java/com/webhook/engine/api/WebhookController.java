@@ -8,6 +8,7 @@ import com.webhook.engine.domain.DeliveryAttempt;
 import com.webhook.engine.domain.DeliveryStatus;
 import com.webhook.engine.domain.WebhookEndpoint;
 import com.webhook.engine.domain.WebhookEvent;
+import com.webhook.engine.port.OutboxPort;
 import com.webhook.engine.port.WebhookRepositoryPort;
 import com.webhook.engine.security.ApiKeyAuthFilter;
 import com.webhook.engine.security.SecretEncryptor;
@@ -30,6 +31,7 @@ import org.springframework.web.server.ResponseStatusException;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 @RestController
@@ -40,16 +42,19 @@ public class WebhookController {
     private final WebhookDeliveryEngine deliveryEngine;
     private final UrlValidator urlValidator;
     private final SecretEncryptor secretEncryptor;
+    private final OutboxPort outbox;
 
     public WebhookController(
             WebhookRepositoryPort repository,
             WebhookDeliveryEngine deliveryEngine,
             UrlValidator urlValidator,
-            SecretEncryptor secretEncryptor) {
+            SecretEncryptor secretEncryptor,
+            Optional<OutboxPort> outbox) {
         this.repository = repository;
         this.deliveryEngine = deliveryEngine;
         this.urlValidator = urlValidator;
         this.secretEncryptor = secretEncryptor;
+        this.outbox = outbox.orElse(null);
     }
 
     @PostMapping("/endpoints")
@@ -157,6 +162,30 @@ public class WebhookController {
         }
         int replayed = deliveryEngine.replayDeadLettersForTenant(tenantId, endpointId);
         return ResponseEntity.ok(Map.of("replayedCount", replayed));
+    }
+
+    @GetMapping("/outbox/stats")
+    public ResponseEntity<Map<String, Long>> outboxStats(HttpServletRequest httpRequest) {
+        requireTenant(httpRequest);
+        if (outbox == null) {
+            return ResponseEntity.ok(Map.of("pending", 0L, "failed", 0L, "sent", 0L));
+        }
+        return ResponseEntity.ok(Map.of(
+                "pending", outbox.countByStatus("PENDING"),
+                "failed", outbox.countByStatus("FAILED"),
+                "sent", outbox.countByStatus("SENT")
+        ));
+    }
+
+    @PostMapping("/outbox/replay")
+    public ResponseEntity<Map<String, Object>> replayFailedOutbox(HttpServletRequest httpRequest) {
+        requireTenant(httpRequest);
+        if (outbox == null) {
+            return ResponseEntity.ok(Map.of("replayed", 0, "failedRemaining", 0L));
+        }
+        int replayed = outbox.replayFailedOutbox();
+        long failedRemaining = outbox.countByStatus("FAILED");
+        return ResponseEntity.ok(Map.of("replayed", replayed, "failedRemaining", failedRemaining));
     }
 
     private String requireTenant(HttpServletRequest request) {

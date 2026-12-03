@@ -33,4 +33,12 @@ public interface OutboxPort {
 
     default void markDead(long outboxId) {
     }
+
+    default int replayFailedOutbox() {
+        return 0;
+    }
+
+    default long countByStatus(String status) {
+        return 0L;
+    }
 }
