@@ -64,7 +64,10 @@ public class WebhookDeliveryEngine implements AutoCloseable {
             java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
     private final OutboxPort outbox;
     private final com.webhook.engine.security.SecretEncryptor secretEncryptor;
+    private static final Duration DEFAULT_DELIVERY_LEASE = Duration.ofSeconds(30);
+
     private final int maxAttempts;
+    private final Duration deliveryLeaseDuration;
     private final Clock clock;
     private final java.util.concurrent.ConcurrentMap<String, CachedEndpoint> endpointCache =
             new java.util.concurrent.ConcurrentHashMap<>();
@@ -90,7 +93,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
             Clock clock) {
         this(repository, queue, httpClient, hmacSigner, rateLimiter, circuitBreaker, backoff,
                 new DeficitRoundRobinScheduler<>(), new InMemoryIdempotencyStoreAdapter(clock),
-                null, null, new SimpleMeterRegistry(), maxAttempts, DEFAULT_MAX_IN_FLIGHT, clock);
+                null, null, new SimpleMeterRegistry(), maxAttempts, DEFAULT_MAX_IN_FLIGHT, DEFAULT_DELIVERY_LEASE, clock);
     }
 
     public WebhookDeliveryEngine(
@@ -107,7 +110,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
             int maxAttempts,
             Clock clock) {
         this(repository, queue, httpClient, hmacSigner, rateLimiter, circuitBreaker, backoff,
-                scheduler, idempotencyStore, null, null, meterRegistry, maxAttempts, DEFAULT_MAX_IN_FLIGHT, clock);
+                scheduler, idempotencyStore, null, null, meterRegistry, maxAttempts, DEFAULT_MAX_IN_FLIGHT, DEFAULT_DELIVERY_LEASE, clock);
     }
 
     public WebhookDeliveryEngine(
@@ -126,6 +129,28 @@ public class WebhookDeliveryEngine implements AutoCloseable {
             int maxAttempts,
             int maxInFlightDeliveries,
             Clock clock) {
+        this(repository, queue, httpClient, hmacSigner, rateLimiter, circuitBreaker, backoff,
+                scheduler, idempotencyStore, outbox, secretEncryptor, meterRegistry,
+                maxAttempts, maxInFlightDeliveries, DEFAULT_DELIVERY_LEASE, clock);
+    }
+
+    public WebhookDeliveryEngine(
+            WebhookRepositoryPort repository,
+            WebhookQueuePort queue,
+            WebhookHttpClientPort httpClient,
+            HmacSigner hmacSigner,
+            TokenBucketRateLimiter rateLimiter,
+            CircuitBreaker circuitBreaker,
+            ExponentialBackoffJitter backoff,
+            DeficitRoundRobinScheduler<QueueMessage> scheduler,
+            IdempotencyStorePort idempotencyStore,
+            OutboxPort outbox,
+            com.webhook.engine.security.SecretEncryptor secretEncryptor,
+            MeterRegistry meterRegistry,
+            int maxAttempts,
+            int maxInFlightDeliveries,
+            Duration deliveryLeaseDuration,
+            Clock clock) {
         this.repository = Objects.requireNonNull(repository);
         this.queue = Objects.requireNonNull(queue);
         this.httpClient = Objects.requireNonNull(httpClient);
@@ -143,8 +168,13 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         if (maxInFlightDeliveries <= 0) {
             throw new IllegalArgumentException("maxInFlightDeliveries must be > 0");
         }
+        Objects.requireNonNull(deliveryLeaseDuration, "deliveryLeaseDuration must not be null");
+        if (deliveryLeaseDuration.isNegative() || deliveryLeaseDuration.isZero()) {
+            throw new IllegalArgumentException("deliveryLeaseDuration must be > 0");
+        }
         this.inFlightSemaphore = new Semaphore(maxInFlightDeliveries);
         this.maxAttempts = maxAttempts;
+        this.deliveryLeaseDuration = deliveryLeaseDuration;
         this.clock = Objects.requireNonNull(clock);
 
         Objects.requireNonNull(meterRegistry);
@@ -276,7 +306,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
             return DeliveryResult.deferred("Not yet due for retry");
         }
 
-        WebhookEvent claimed = repository.tryClaimForDelivery(current, now, now.plusSeconds(30)).orElse(null);
+        WebhookEvent claimed = repository.tryClaimForDelivery(current, now, now.plus(deliveryLeaseDuration)).orElse(null);
         if (claimed == null) {
             log.debug("Event {} already claimed by another worker; leaving unacknowledged for recovery", current.eventId());
             return DeliveryResult.deferred("Delivery already claimed");
@@ -286,9 +316,12 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         if (endpoint == null || !endpoint.enabled()) {
             String reason = endpoint == null ? "Endpoint not found" : "Endpoint disabled";
             WebhookEvent dead = claimed.withDeadLetter(claimed.attemptCount(), reason);
-            if (transitionWithOutbox(claimed, dead, OutboxPort.Destination.DLQ, 0)) {
-                dlqCounter.increment();
+            if (!transitionWithOutbox(claimed, dead, OutboxPort.Destination.DLQ, 0)) {
+                log.warn("Stale delivery lease for event {} (version {}); skipping disabled-endpoint DLQ transition",
+                        claimed.eventId(), claimed.version());
+                return DeliveryResult.deferred("Delivery lease expired");
             }
+            dlqCounter.increment();
             return DeliveryResult.deadLettered(0, reason);
         }
 
@@ -296,9 +329,12 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         if (age.compareTo(Duration.ofHours(24)) >= 0) {
             String reason = "Max event age (24h) exceeded";
             WebhookEvent dead = claimed.withDeadLetter(claimed.attemptCount(), reason);
-            if (transitionWithOutbox(claimed, dead, OutboxPort.Destination.DLQ, 0)) {
-                dlqCounter.increment();
+            if (!transitionWithOutbox(claimed, dead, OutboxPort.Destination.DLQ, 0)) {
+                log.warn("Stale delivery lease for event {} (version {}); skipping max-age DLQ transition",
+                        claimed.eventId(), claimed.version());
+                return DeliveryResult.deferred("Delivery lease expired");
             }
+            dlqCounter.increment();
             return DeliveryResult.deadLettered(0, reason);
         }
 

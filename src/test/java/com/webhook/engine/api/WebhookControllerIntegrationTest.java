@@ -220,5 +220,12 @@ class WebhookControllerIntegrationTest {
                 .andExpect(status().isOk())
                 .andReturn();
         assertFalse(objectMapper.readTree(patched.getResponse().getContentAsString()).get("enabled").asBoolean());
+
+        // Dispatching to disabled endpoint -> 409 Conflict
+        mockMvc.perform(post("/api/v1/webhooks/dispatch")
+                        .header("X-Api-Key", "dev-api-key")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(dispatchJson))
+                .andExpect(status().isConflict());
     }
 }

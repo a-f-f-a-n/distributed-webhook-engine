@@ -133,6 +133,9 @@ public class WebhookController {
         WebhookEndpoint endpoint = repository.findEndpointById(request.endpointId())
                 .filter(ep -> tenantId.equals(ep.tenantId()))
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Endpoint not found"));
+        if (!endpoint.enabled()) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Endpoint is disabled");
+        }
 
         int totalUtf8Bytes = request.payload().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
         if (request.headers() != null) {

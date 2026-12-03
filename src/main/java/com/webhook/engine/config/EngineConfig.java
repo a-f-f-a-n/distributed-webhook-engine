@@ -251,6 +251,8 @@ public class EngineConfig {
             MeterRegistry meterRegistry,
             WebhookProperties props,
             Clock clock) {
+        var e = props.getEngine();
+        long leaseSeconds = Math.max(30L, (e.getHttpConnectTimeoutMs() + e.getHttpRequestTimeoutMs()) / 1000L + 15L);
         return new WebhookDeliveryEngine(
                 repository,
                 queue,
@@ -264,8 +266,9 @@ public class EngineConfig {
                 outbox,
                 secretEncryptor,
                 meterRegistry,
-                props.getEngine().getMaxAttempts(),
+                e.getMaxAttempts(),
                 32,
+                Duration.ofSeconds(leaseSeconds),
                 clock
         );
     }

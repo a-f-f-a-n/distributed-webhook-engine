@@ -2,7 +2,6 @@ package com.webhook.engine.adapter.http;
 
 import com.webhook.engine.port.WebhookHttpClientPort;
 import com.webhook.engine.security.UrlValidator;
-import com.webhook.engine.security.UrlValidator.ValidatedTarget;
 import org.apache.hc.client5.http.DnsResolver;
 import org.apache.hc.client5.http.classic.methods.HttpPost;
 import org.apache.hc.client5.http.config.ConnectionConfig;
@@ -102,7 +101,7 @@ public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort, Auto
         try {
             return httpClient.execute(post, response -> {
                 String boundedBody = response.getEntity() != null
-                        ? readBounded(response.getEntity().getContent())
+                        ? readBounded(response.getEntity().getContent(), post)
                         : null;
                 return new HttpResponse(response.getCode(), boundedBody, null);
             });
@@ -117,12 +116,16 @@ public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort, Auto
         httpClient.close();
     }
 
-    private String readBounded(InputStream in) throws IOException {
+    private String readBounded(InputStream in, HttpPost post) throws IOException {
         if (in == null) {
             return null;
         }
         try (in) {
-            byte[] buf = in.readNBytes(MAX_RESPONSE_BYTES);
+            byte[] buf = in.readNBytes(MAX_RESPONSE_BYTES + 1);
+            if (buf.length > MAX_RESPONSE_BYTES) {
+                post.abort();
+                return new String(buf, 0, MAX_RESPONSE_BYTES, StandardCharsets.UTF_8);
+            }
             return new String(buf, StandardCharsets.UTF_8);
         }
     }

@@ -20,11 +20,11 @@ See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full system diagram, delivery g
   - **Sliding-Window Ring Buffer** `CircuitBreaker` (`CLOSED -> OPEN -> HALF_OPEN`), per-endpoint `TokenBucketRateLimiter`, and full-jitter `ExponentialBackoffJitter`.
   - Retryable (`0/408/429/5xx`) vs. permanent (`4xx`) HTTP classification.
 - **Security**:
-  - `X-Api-Key` authentication (`ApiKeyAuthFilter`) with server-derived `tenantId`, per-tenant API rate limiting, and cross-tenant ownership checks (`401`/`403`).
+  - `X-Api-Key` constant-time authentication (`ApiKeyAuthFilter`) with server-derived `tenantId`, per-tenant API rate limiting, and cross-tenant ownership checks (`401`/`403`/`404`).
   - **AES-256-GCM** secret encryption at rest (`SecretEncryptor`) & secret redaction in API responses (`EndpointResponse`).
-  - **SSRF Protection** (`UrlValidator` + `Redirect.NEVER` + 16 KB bounded response read) & case-insensitive `X-Webhook-*` header protection.
+  - **SSRF Protection** (`UrlValidator` + Apache HttpClient 5 connect-time `DnsResolver` IP pinning + disabled redirects + 16 KB bounded response abort) & case-insensitive `X-Webhook-*` header protection.
 - **Observability & Tooling**:
-  - Micrometer + **Prometheus** (`/actuator/prometheus`), health/readiness probes (`/actuator/health`), **OpenAPI / Swagger UI** (`/swagger-ui.html`), Docker Compose (LocalStack + PostgreSQL + Prometheus + Grafana), and `k6` load tests.
+  - Micrometer + **Prometheus** (`http://localhost:8081/actuator/prometheus`), health/readiness probes (`http://localhost:8081/actuator/health`), provisioned **Grafana** dashboard, **OpenAPI / Swagger UI** (`/swagger-ui.html`), Docker Compose (LocalStack + PostgreSQL + Prometheus + Grafana), and `k6` load tests (measured results in [`BENCHMARKS.md`](BENCHMARKS.md)).
 
 ---
 
@@ -41,8 +41,9 @@ docker compose up -d
 mvn spring-boot:run -Dspring-boot.run.profiles=docker
 ```
 - **Swagger UI**: `http://localhost:8080/swagger-ui.html`
+- **Actuator / Prometheus Metrics**: `http://localhost:8081/actuator/prometheus`
 - **Prometheus**: `http://localhost:9090`
-- **Grafana**: `http://localhost:3000` (`admin` / `admin`)
+- **Grafana**: `http://localhost:3000` (`admin` / `admin`, auto-provisioned `Distributed Webhook Engine` dashboard)
 
 ### 3. Run the End-to-End Demo
 ```bash
@@ -60,11 +61,14 @@ Default dev keys in `application.yml`: `dev-api-key` (`tenant-default`) and `ten
 | :--- | :--- | :--- |
 | `POST` | `/api/v1/endpoints` | Register a webhook endpoint (SSRF-validated, secret encrypted & redacted) |
 | `GET` | `/api/v1/endpoints/{id}` | Fetch endpoint metadata (owner tenant only) |
+| `PATCH` | `/api/v1/endpoints/{id}?enabled=false` | Enable or disable an endpoint (owner tenant only, invalidates cache) |
 | `POST` | `/api/v1/webhooks/dispatch` | Submit a webhook event (supports `Idempotency-Key` header) |
 | `GET` | `/api/v1/webhooks/{eventId}` | Inspect event delivery status (`PENDING`, `RETRY_SCHEDULED`, `DELIVERED`, `DEAD_LETTER`) |
 | `GET` | `/api/v1/webhooks/{eventId}/attempts` | List delivery attempts across replay generations |
 | `POST` | `/api/v1/dlq/replay` | Replay `DEAD_LETTER` events for the authenticated tenant |
-| `GET` | `/actuator/prometheus` | Prometheus scrape endpoint |
+| `GET` | `/api/v1/outbox/stats` | Inspect `pending`/`failed`/`sent` outbox counts for the authenticated tenant |
+| `POST` | `/api/v1/outbox/replay` | Replay `FAILED` outbox entries for the authenticated tenant |
+| `GET` | `:8081/actuator/prometheus` | Prometheus scrape endpoint (isolated management port) |
 
 ---
 
