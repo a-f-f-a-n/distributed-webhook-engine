@@ -16,7 +16,10 @@ class UrlValidatorTest {
         assertThrows(IllegalArgumentException.class, () -> strictValidator.validate("http://169.254.169.254/latest/meta-data"));
         assertThrows(IllegalArgumentException.class, () -> strictValidator.validate("http://10.0.0.1/internal"));
         assertThrows(IllegalArgumentException.class, () -> strictValidator.validate("http://192.168.1.10/admin"));
+        assertThrows(IllegalArgumentException.class, () -> strictValidator.validate("http://198.18.0.1/bench"));
         assertThrows(IllegalArgumentException.class, () -> strictValidator.validate("http://[fc00::1]/hook"));
+        assertThrows(IllegalArgumentException.class, () -> strictValidator.validate("http://[::ffff:127.0.0.1]/hook"));
+        assertThrows(IllegalArgumentException.class, () -> strictValidator.validate("http://[::ffff:169.254.169.254]/latest"));
         assertThrows(IllegalArgumentException.class, () -> strictValidator.validate("file:///etc/passwd"));
         assertThrows(IllegalArgumentException.class, () -> strictValidator.validate("ftp://example.com/file"));
     }
