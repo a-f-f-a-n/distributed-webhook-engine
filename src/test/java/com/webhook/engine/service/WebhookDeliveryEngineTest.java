@@ -106,6 +106,7 @@ class WebhookDeliveryEngineTest {
         assertEquals(1, afterFirst.attemptCount());
 
         // Attempt 2 -> DEAD_LETTER (maxAttempts = 2)
+        clock.advance(Duration.ofSeconds(1));
         DeliveryResult second = engine.deliver(afterFirst);
         assertFalse(second.delivered());
         assertEquals(DeliveryStatus.DEAD_LETTER, second.resultingStatus());
@@ -352,5 +353,40 @@ class WebhookDeliveryEngineTest {
         // After visibility timeout expires, message is recoverable again
         clock.advance(Duration.ofSeconds(31));
         assertEquals(1, leaseQueue.poll(10).size());
+    }
+
+    @Test
+    void preventsConcurrentDuplicateHttpSendAndRejectsStaleVersion() {
+        java.util.concurrent.atomic.AtomicInteger httpCalls = new java.util.concurrent.atomic.AtomicInteger();
+        WebhookHttpClientPort countingClient = (url, body, headers) -> {
+            httpCalls.incrementAndGet();
+            return new HttpResponse(200, "ok", null);
+        };
+        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
+                repository, queue, countingClient, signer, rateLimiter, circuitBreaker, backoff, 3, clock
+        );
+
+        WebhookEvent v0 = new WebhookEvent(
+                "evt-lease", "ep-1", "ping", "{}", Map.of(), 0, 0, 0L,
+                DeliveryStatus.PENDING, clock.instant(), null, null
+        );
+        repository.saveEvent(v0);
+
+        // Pre-claim lease simulates another worker currently executing HTTP POST
+        assertTrue(repository.tryClaimForDelivery("evt-lease", 0, 0L, clock.instant(), clock.instant().plusSeconds(30)));
+        DeliveryResult skipped = engine.deliver(v0);
+        assertEquals(0, httpCalls.get());
+        assertEquals(DeliveryStatus.RETRY_SCHEDULED, skipped.resultingStatus());
+
+        // Advance past lease expiry, update DB to version 1 (simulating progress), send stale v0 -> ignored
+        clock.advance(Duration.ofSeconds(31));
+        WebhookEvent v1 = v0.withRetry(1, clock.instant(), "http 503");
+        repository.saveEvent(v1);
+        engine.deliver(v0);
+        assertEquals(0, httpCalls.get());
+
+        // Delivering current v1 succeeds
+        assertTrue(engine.deliver(v1).delivered());
+        assertEquals(1, httpCalls.get());
     }
 }

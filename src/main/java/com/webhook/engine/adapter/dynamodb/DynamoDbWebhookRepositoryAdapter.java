@@ -132,16 +132,26 @@ public class DynamoDbWebhookRepositoryAdapter implements WebhookRepositoryPort {
         }
 
         try {
+            boolean isReplay = expectedCurrent.status() == DeliveryStatus.DEAD_LETTER
+                    && next.status() == DeliveryStatus.PENDING
+                    && next.replayGeneration() > expectedCurrent.replayGeneration();
+            String cond = isReplay
+                    ? "version = :expectedVer AND #st = :dlq"
+                    : "version = :expectedVer AND #st <> :delivered AND #st <> :dlq";
+            Map<String, AttributeValue> vals = isReplay
+                    ? Map.of(
+                            ":expectedVer", AttributeValue.fromN(Long.toString(expectedCurrent.version())),
+                            ":dlq", AttributeValue.fromS(DeliveryStatus.DEAD_LETTER.name()))
+                    : Map.of(
+                            ":expectedVer", AttributeValue.fromN(Long.toString(expectedCurrent.version())),
+                            ":delivered", AttributeValue.fromS(DeliveryStatus.DELIVERED.name()),
+                            ":dlq", AttributeValue.fromS(DeliveryStatus.DEAD_LETTER.name()));
             dynamoDbClient.putItem(PutItemRequest.builder()
                     .tableName(eventsTable)
                     .item(item)
-                    .conditionExpression("version = :expectedVer AND #st <> :delivered AND #st <> :dlq")
+                    .conditionExpression(cond)
                     .expressionAttributeNames(Map.of("#st", "status"))
-                    .expressionAttributeValues(Map.of(
-                            ":expectedVer", AttributeValue.fromN(Long.toString(expectedCurrent.version())),
-                            ":delivered", AttributeValue.fromS(DeliveryStatus.DELIVERED.name()),
-                            ":dlq", AttributeValue.fromS(DeliveryStatus.DEAD_LETTER.name())
-                    ))
+                    .expressionAttributeValues(vals)
                     .build());
             return true;
         } catch (software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException e) {

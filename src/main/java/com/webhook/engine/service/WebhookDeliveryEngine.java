@@ -195,9 +195,10 @@ public class WebhookDeliveryEngine {
                 }
             }
             WebhookEvent reset = dead.withReplay();
-            repository.saveEvent(reset);
-            publishToQueueOrOutbox(OutboxPort.Destination.MAIN, 0, reset);
-            replayed++;
+            if (repository.transitionEventState(dead, reset)) {
+                publishToQueueOrOutbox(OutboxPort.Destination.MAIN, 0, reset);
+                replayed++;
+            }
         }
         return replayed;
     }
@@ -256,6 +257,25 @@ public class WebhookDeliveryEngine {
                     ? DeliveryResult.success(200)
                     : DeliveryResult.deadLettered(0, current.lastError());
         }
+        if (incoming.replayGeneration() < current.replayGeneration() || incoming.version() < current.version()) {
+            log.debug("Skipping stale message for event {} (incoming gen/ver={}/{} < current {}/{})",
+                    current.eventId(), incoming.replayGeneration(), incoming.version(),
+                    current.replayGeneration(), current.version());
+            return DeliveryResult.retryScheduled(0, "Stale message ignored");
+        }
+
+        Instant now = clock.instant();
+        if (current.nextAttemptAt() != null && current.nextAttemptAt().isAfter(now)) {
+            Duration remaining = Duration.between(now, current.nextAttemptAt());
+            publishToQueueOrOutbox(OutboxPort.Destination.MAIN, (int) Math.max(1, remaining.toSeconds()), current);
+            return DeliveryResult.retryScheduled(0, "Not yet due for retry");
+        }
+
+        if (!repository.tryClaimForDelivery(
+                current.eventId(), current.replayGeneration(), current.version(), now, now.plusSeconds(30))) {
+            log.debug("Event {} already claimed by another worker; skipping duplicate delivery", current.eventId());
+            return DeliveryResult.retryScheduled(0, "Delivery already claimed");
+        }
 
         WebhookEndpoint endpoint = resolveEndpoint(current.endpointId()).orElse(null);
         if (endpoint == null || !endpoint.enabled()) {
@@ -276,14 +296,13 @@ public class WebhookDeliveryEngine {
         if (!rateLimiter.tryAcquire(endpoint.id(), endpoint.burstCapacity(), endpoint.maxRequestsPerSecond())) {
             rateLimitedCounter.increment();
             Duration delay = Duration.ofSeconds(1);
-            WebhookEvent rescheduled = current.withRetry(current.attemptCount(), clock.instant().plus(delay), "Rate limit exceeded");
+            WebhookEvent rescheduled = current.withRetry(current.attemptCount(), now.plus(delay), "Rate limit exceeded");
             if (repository.transitionEventState(current, rescheduled)) {
                 publishToQueueOrOutbox(OutboxPort.Destination.MAIN, (int) delay.toSeconds(), rescheduled);
             }
             return DeliveryResult.retryScheduled(429, "Rate limit exceeded");
         }
 
-        Instant now = clock.instant();
         String plaintextSecret = secretEncryptor != null
                 ? secretEncryptor.decrypt(endpoint.signingSecret())
                 : endpoint.signingSecret();

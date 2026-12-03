@@ -125,7 +125,35 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
     }
 
     @Override
+    public boolean tryClaimForDelivery(
+            String eventId,
+            int expectedReplayGeneration,
+            long expectedVersion,
+            Instant now,
+            Instant leaseUntil) {
+        int updated = jdbc.update("""
+                UPDATE webhook_events
+                SET delivery_lease_until = ?
+                WHERE event_id = ?
+                  AND replay_generation = ?
+                  AND version = ?
+                  AND status IN ('PENDING', 'RETRY_SCHEDULED')
+                  AND (delivery_lease_until IS NULL OR delivery_lease_until <= ?)
+                """,
+                Timestamp.from(leaseUntil),
+                eventId,
+                expectedReplayGeneration,
+                expectedVersion,
+                Timestamp.from(now)
+        );
+        return updated > 0;
+    }
+
+    @Override
     public boolean transitionEventState(WebhookEvent expectedCurrent, WebhookEvent next) {
+        boolean isReplay = expectedCurrent.status() == DeliveryStatus.DEAD_LETTER
+                && next.status() == DeliveryStatus.PENDING
+                && next.replayGeneration() > expectedCurrent.replayGeneration();
         int updated = jdbc.update("""
                 UPDATE webhook_events
                 SET attempt_count = ?,
@@ -133,10 +161,11 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
                     version = ?,
                     status = ?,
                     next_attempt_at = ?,
-                    last_error = ?
+                    last_error = ?,
+                    delivery_lease_until = NULL
                 WHERE event_id = ?
                   AND version = ?
-                  AND status NOT IN ('DELIVERED', 'DEAD_LETTER')
+                  AND (status NOT IN ('DELIVERED', 'DEAD_LETTER') OR (? AND status = 'DEAD_LETTER'))
                 """,
                 next.attemptCount(),
                 next.replayGeneration(),
@@ -145,7 +174,8 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
                 next.nextAttemptAt() != null ? Timestamp.from(next.nextAttemptAt()) : null,
                 next.lastError(),
                 expectedCurrent.eventId(),
-                expectedCurrent.version()
+                expectedCurrent.version(),
+                isReplay
         );
         return updated > 0;
     }

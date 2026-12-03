@@ -17,6 +17,7 @@ public class InMemoryWebhookRepositoryAdapter implements WebhookRepositoryPort {
 
     private final ConcurrentMap<String, WebhookEndpoint> endpoints = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, WebhookEvent> events = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, java.time.Instant> deliveryLeases = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, List<DeliveryAttempt>> attempts = new ConcurrentHashMap<>();
 
     @Override
@@ -35,20 +36,49 @@ public class InMemoryWebhookRepositoryAdapter implements WebhookRepositoryPort {
     }
 
     @Override
+    public boolean tryClaimForDelivery(
+            String eventId,
+            int expectedReplayGeneration,
+            long expectedVersion,
+            java.time.Instant now,
+            java.time.Instant leaseUntil) {
+        final boolean[] claimed = {false};
+        events.computeIfPresent(eventId, (id, current) -> {
+            if (current.status() == DeliveryStatus.DELIVERED || current.status() == DeliveryStatus.DEAD_LETTER) {
+                return current;
+            }
+            if (current.replayGeneration() != expectedReplayGeneration || current.version() != expectedVersion) {
+                return current;
+            }
+            java.time.Instant activeLease = deliveryLeases.get(eventId);
+            if (activeLease != null && activeLease.isAfter(now)) {
+                return current;
+            }
+            deliveryLeases.put(eventId, leaseUntil);
+            claimed[0] = true;
+            return current;
+        });
+        return claimed[0];
+    }
+
+    @Override
     public boolean transitionEventState(WebhookEvent expectedCurrent, WebhookEvent next) {
         final boolean[] transitioned = {false};
         events.compute(expectedCurrent.eventId(), (id, current) -> {
             if (current == null) {
                 return null;
             }
-            if (current.status() == DeliveryStatus.DELIVERED || current.status() == DeliveryStatus.DEAD_LETTER) {
-                if (next.status() != DeliveryStatus.PENDING) {
-                    return current;
-                }
+            boolean isValidReplay = current.status() == DeliveryStatus.DEAD_LETTER
+                    && next.status() == DeliveryStatus.PENDING
+                    && next.replayGeneration() > current.replayGeneration();
+            if ((current.status() == DeliveryStatus.DELIVERED || current.status() == DeliveryStatus.DEAD_LETTER)
+                    && !isValidReplay) {
+                return current;
             }
             if (current.version() != expectedCurrent.version()) {
                 return current;
             }
+            deliveryLeases.remove(id);
             transitioned[0] = true;
             return next;
         });

@@ -41,6 +41,15 @@ public interface WebhookRepositoryPort {
 
     boolean transitionEventState(WebhookEvent expectedCurrent, WebhookEvent next);
 
+    default boolean tryClaimForDelivery(
+            String eventId,
+            int expectedReplayGeneration,
+            long expectedVersion,
+            java.time.Instant now,
+            java.time.Instant leaseUntil) {
+        return true;
+    }
+
     Optional<WebhookEvent> findEventById(String eventId);
 
     List<WebhookEvent> findEventsByStatus(DeliveryStatus status);
