@@ -101,6 +101,7 @@ public class CircuitBreaker {
         private final SlidingWindowRingBuffer window;
         private State state = State.CLOSED;
         private int halfOpenSuccesses = 0;
+        private int halfOpenInFlight = 0;
         private Instant openedAt = null;
 
         EndpointCircuit(int windowSize) {
@@ -112,19 +113,29 @@ public class CircuitBreaker {
                 if (Duration.between(openedAt, now).compareTo(openDuration) >= 0) {
                     state = State.HALF_OPEN;
                     halfOpenSuccesses = 0;
+                    halfOpenInFlight = 1;
                     return true;
                 }
                 return false;
+            }
+            if (state == State.HALF_OPEN) {
+                if (halfOpenInFlight >= 1) {
+                    return false;
+                }
+                halfOpenInFlight++;
+                return true;
             }
             return true;
         }
 
         synchronized void onSuccess(int halfOpenSuccessThreshold) {
             if (state == State.HALF_OPEN) {
+                halfOpenInFlight = Math.max(0, halfOpenInFlight - 1);
                 halfOpenSuccesses++;
                 if (halfOpenSuccesses >= halfOpenSuccessThreshold) {
                     state = State.CLOSED;
                     halfOpenSuccesses = 0;
+                    halfOpenInFlight = 0;
                     openedAt = null;
                     window.reset();
                 }
@@ -138,6 +149,7 @@ public class CircuitBreaker {
                 state = State.OPEN;
                 openedAt = now;
                 halfOpenSuccesses = 0;
+                halfOpenInFlight = 0;
                 return;
             }
             window.record(true);

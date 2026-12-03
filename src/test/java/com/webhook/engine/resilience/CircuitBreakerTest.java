@@ -75,4 +75,22 @@ class CircuitBreakerTest {
         assertEquals(0.6, cb.getFailureRate("ep-2"), 1e-6);
         assertEquals(State.OPEN, cb.getState("ep-2"));
     }
+
+    @Test
+    void limitsConcurrentHalfOpenProbesToOne() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-02T12:00:00Z"));
+        CircuitBreaker cb = new CircuitBreaker(1, Duration.ofSeconds(10), 1, clock);
+
+        cb.recordFailure("ep-3");
+        assertEquals(State.OPEN, cb.getState("ep-3"));
+
+        clock.advance(Duration.ofSeconds(10));
+        assertTrue(cb.allowRequest("ep-3"));
+        // Second concurrent probe is rejected while first probe is still in-flight
+        assertFalse(cb.allowRequest("ep-3"));
+
+        cb.recordSuccess("ep-3");
+        assertEquals(State.CLOSED, cb.getState("ep-3"));
+        assertTrue(cb.allowRequest("ep-3"));
+    }
 }
