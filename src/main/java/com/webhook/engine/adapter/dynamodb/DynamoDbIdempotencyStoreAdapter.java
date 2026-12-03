@@ -4,6 +4,7 @@ import com.webhook.engine.port.IdempotencyStorePort;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException;
+import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
 
 import java.time.Clock;
@@ -25,27 +26,51 @@ public class DynamoDbIdempotencyStoreAdapter implements IdempotencyStorePort {
     }
 
     @Override
-    public boolean tryAcquire(String idempotencyKey, Duration ttl) {
+    public AcquireResult tryAcquire(
+            String tenantId,
+            String idempotencyKey,
+            String requestFingerprint,
+            String eventId,
+            Duration ttl) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(idempotencyKey, "idempotencyKey must not be null");
+        Objects.requireNonNull(requestFingerprint, "requestFingerprint must not be null");
+        Objects.requireNonNull(eventId, "eventId must not be null");
         Objects.requireNonNull(ttl, "ttl must not be null");
 
         Instant now = clock.instant();
         long nowEpoch = now.getEpochSecond();
         long expiresAtEpoch = now.plus(ttl).getEpochSecond();
+        String pk = tenantId + "#" + idempotencyKey;
 
         try {
             dynamoDbClient.putItem(PutItemRequest.builder()
                     .tableName(tableName)
                     .item(Map.of(
-                            "pk", AttributeValue.fromS(idempotencyKey),
+                            "pk", AttributeValue.fromS(pk),
+                            "fingerprint", AttributeValue.fromS(requestFingerprint),
+                            "eventId", AttributeValue.fromS(eventId),
                             "expiresAt", AttributeValue.fromN(Long.toString(expiresAtEpoch))
                     ))
                     .conditionExpression("attribute_not_exists(pk) OR expiresAt <= :now")
                     .expressionAttributeValues(Map.of(":now", AttributeValue.fromN(Long.toString(nowEpoch))))
                     .build());
-            return true;
+            return AcquireResult.acquired();
         } catch (ConditionalCheckFailedException e) {
-            return false;
+            var existing = dynamoDbClient.getItem(GetItemRequest.builder()
+                    .tableName(tableName)
+                    .key(Map.of("pk", AttributeValue.fromS(pk)))
+                    .build());
+            if (existing != null && existing.hasItem() && existing.item().containsKey("fingerprint")) {
+                String existingFp = existing.item().get("fingerprint").s();
+                if (requestFingerprint.equals(existingFp)) {
+                    String existingEventId = existing.item().containsKey("eventId")
+                            ? existing.item().get("eventId").s()
+                            : eventId;
+                    return AcquireResult.replay(existingEventId);
+                }
+            }
+            return AcquireResult.conflict();
         }
     }
 }

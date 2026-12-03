@@ -83,17 +83,36 @@ class WebhookControllerIntegrationTest {
         mockMvc.perform(get("/api/v1/webhooks/{eventId}", eventId))
                 .andExpect(status().isOk());
 
-        // Idempotency-Key: first request accepted (202), duplicate rejected (409)
-        mockMvc.perform(post("/api/v1/webhooks/dispatch")
+        // Idempotency-Key: first request accepted (202)
+        MvcResult firstIdem = mockMvc.perform(post("/api/v1/webhooks/dispatch")
                         .header("Idempotency-Key", "req-idem-123")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(dispatchJson))
-                .andExpect(status().isAccepted());
+                .andExpect(status().isAccepted())
+                .andReturn();
+        String firstEventId = objectMapper.readTree(firstIdem.getResponse().getContentAsString()).get("eventId").asText();
 
-        mockMvc.perform(post("/api/v1/webhooks/dispatch")
+        // Same Idempotency-Key + same payload -> idempotent replay returning original eventId
+        MvcResult replayIdem = mockMvc.perform(post("/api/v1/webhooks/dispatch")
                         .header("Idempotency-Key", "req-idem-123")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(dispatchJson))
+                .andExpect(status().isAccepted())
+                .andReturn();
+        assertEquals(firstEventId, objectMapper.readTree(replayIdem.getResponse().getContentAsString()).get("eventId").asText());
+
+        // Same Idempotency-Key + different payload -> 409 Conflict
+        String conflictingJson = """
+                {
+                  "endpointId": "%s",
+                  "eventType": "customer.updated",
+                  "payload": "{\\"customerId\\":\\"cus_DIFFERENT\\"}"
+                }
+                """.formatted(endpointId);
+        mockMvc.perform(post("/api/v1/webhooks/dispatch")
+                        .header("Idempotency-Key", "req-idem-123")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(conflictingJson))
                 .andExpect(status().isConflict());
 
         mockMvc.perform(post("/api/v1/dlq/replay"))

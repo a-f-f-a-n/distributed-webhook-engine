@@ -5,12 +5,14 @@ import com.webhook.engine.adapter.dynamodb.DynamoDbIdempotencyStoreAdapter;
 import com.webhook.engine.adapter.dynamodb.DynamoDbWebhookRepositoryAdapter;
 import com.webhook.engine.adapter.http.JavaHttpWebhookClientAdapter;
 import com.webhook.engine.adapter.memory.InMemoryIdempotencyStoreAdapter;
+import com.webhook.engine.adapter.memory.InMemoryOutboxAdapter;
 import com.webhook.engine.adapter.memory.InMemoryWebhookQueueAdapter;
 import com.webhook.engine.adapter.memory.InMemoryWebhookRepositoryAdapter;
 import com.webhook.engine.adapter.postgres.PostgresWebhookRepositoryAdapter;
 import com.webhook.engine.adapter.sqs.SqsWebhookQueueAdapter;
 import com.webhook.engine.domain.WebhookEvent;
 import com.webhook.engine.port.IdempotencyStorePort;
+import com.webhook.engine.port.OutboxPort;
 import com.webhook.engine.port.WebhookHttpClientPort;
 import com.webhook.engine.port.WebhookQueuePort;
 import com.webhook.engine.port.WebhookRepositoryPort;
@@ -19,6 +21,7 @@ import com.webhook.engine.resilience.DeficitRoundRobinScheduler;
 import com.webhook.engine.resilience.ExponentialBackoffJitter;
 import com.webhook.engine.resilience.TokenBucketRateLimiter;
 import com.webhook.engine.security.HmacSigner;
+import com.webhook.engine.service.OutboxPublisher;
 import com.webhook.engine.service.WebhookDeliveryEngine;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -133,8 +136,11 @@ public class EngineConfig {
 
     @Bean
     @ConditionalOnProperty(prefix = "webhook.postgres", name = "enabled", havingValue = "true")
-    public WebhookRepositoryPort postgresWebhookRepositoryAdapter(JdbcTemplate jdbcTemplate, ObjectMapper objectMapper) {
-        return new PostgresWebhookRepositoryAdapter(jdbcTemplate, objectMapper);
+    public PostgresWebhookRepositoryAdapter postgresWebhookRepositoryAdapter(
+            JdbcTemplate jdbcTemplate,
+            ObjectMapper objectMapper,
+            Clock clock) {
+        return new PostgresWebhookRepositoryAdapter(jdbcTemplate, objectMapper, clock);
     }
 
     @Bean
@@ -156,8 +162,8 @@ public class EngineConfig {
 
     @Bean
     @ConditionalOnMissingBean(WebhookQueuePort.class)
-    public WebhookQueuePort inMemoryWebhookQueueAdapter() {
-        return new InMemoryWebhookQueueAdapter();
+    public WebhookQueuePort inMemoryWebhookQueueAdapter(Clock clock) {
+        return new InMemoryWebhookQueueAdapter(clock);
     }
 
     @Bean
@@ -173,6 +179,17 @@ public class EngineConfig {
     }
 
     @Bean
+    @ConditionalOnMissingBean(OutboxPort.class)
+    public OutboxPort inMemoryOutboxAdapter(Clock clock) {
+        return new InMemoryOutboxAdapter(clock);
+    }
+
+    @Bean
+    public OutboxPublisher outboxPublisher(OutboxPort outbox, WebhookQueuePort queue, Clock clock) {
+        return new OutboxPublisher(outbox, queue, clock);
+    }
+
+    @Bean
     public WebhookDeliveryEngine webhookDeliveryEngine(
             WebhookRepositoryPort repository,
             WebhookQueuePort queue,
@@ -182,6 +199,7 @@ public class EngineConfig {
             CircuitBreaker circuitBreaker,
             ExponentialBackoffJitter backoff,
             IdempotencyStorePort idempotencyStore,
+            OutboxPort outbox,
             MeterRegistry meterRegistry,
             WebhookProperties props,
             Clock clock) {
@@ -195,8 +213,10 @@ public class EngineConfig {
                 backoff,
                 new DeficitRoundRobinScheduler<WebhookQueuePort.QueueMessage>(),
                 idempotencyStore,
+                outbox,
                 meterRegistry,
                 props.getEngine().getMaxAttempts(),
+                32,
                 clock
         );
     }

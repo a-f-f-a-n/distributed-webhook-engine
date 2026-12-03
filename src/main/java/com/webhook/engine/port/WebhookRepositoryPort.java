@@ -16,6 +16,8 @@ public interface WebhookRepositoryPort {
 
     void saveEvent(WebhookEvent event);
 
+    boolean transitionEventState(WebhookEvent expectedCurrent, WebhookEvent next);
+
     Optional<WebhookEvent> findEventById(String eventId);
 
     List<WebhookEvent> findEventsByStatus(DeliveryStatus status);

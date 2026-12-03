@@ -1,0 +1,59 @@
+package com.webhook.engine.service;
+
+import com.webhook.engine.port.OutboxPort;
+import com.webhook.engine.port.OutboxPort.Destination;
+import com.webhook.engine.port.OutboxPort.OutboxEntry;
+import com.webhook.engine.port.WebhookQueuePort;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.scheduling.annotation.Scheduled;
+
+import java.time.Clock;
+import java.time.Duration;
+import java.util.List;
+import java.util.Objects;
+
+/**
+ * Bounded, retryable outbox publisher that forwards durable outbox records to SQS/queue
+ * and marks them SENT only after queue acceptance.
+ */
+public class OutboxPublisher {
+
+    private static final Logger log = LoggerFactory.getLogger(OutboxPublisher.class);
+    private static final Duration LEASE_DURATION = Duration.ofSeconds(30);
+
+    private final OutboxPort outbox;
+    private final WebhookQueuePort queue;
+    private final Clock clock;
+
+    public OutboxPublisher(OutboxPort outbox, WebhookQueuePort queue, Clock clock) {
+        this.outbox = Objects.requireNonNull(outbox);
+        this.queue = Objects.requireNonNull(queue);
+        this.clock = Objects.requireNonNull(clock);
+    }
+
+    @Scheduled(fixedDelayString = "${webhook.outbox.poll-interval-ms:100}")
+    public int publishPendingBatch() {
+        List<OutboxEntry> entries = outbox.claimBatch(20, LEASE_DURATION);
+        int published = 0;
+        for (OutboxEntry entry : entries) {
+            try {
+                if (entry.destination() == Destination.DLQ) {
+                    queue.enqueueDeadLetter(entry.event());
+                } else if (entry.delaySeconds() > 0) {
+                    queue.enqueueDelayed(entry.event(), Duration.ofSeconds(entry.delaySeconds()));
+                } else {
+                    queue.enqueue(entry.event());
+                }
+                outbox.markSent(entry.id());
+                published++;
+            } catch (RuntimeException ex) {
+                long backoffSeconds = Math.min(60, 1L << Math.min(entry.attempts(), 6));
+                outbox.markFailed(entry.id(), clock.instant().plusSeconds(backoffSeconds));
+                log.warn("Failed to publish outbox entry {} (eventId={}); rescheduled in {}s",
+                        entry.id(), entry.eventId(), backoffSeconds, ex);
+            }
+        }
+        return published;
+    }
+}

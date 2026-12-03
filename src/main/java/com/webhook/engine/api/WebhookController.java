@@ -77,8 +77,8 @@ public class WebhookController {
                 null,
                 null
         );
-        deliveryEngine.submit(event, idempotencyKey);
-        return ResponseEntity.accepted().body(new DispatchWebhookResponse(event.eventId(), event.status()));
+        WebhookEvent submitted = deliveryEngine.submit(event, idempotencyKey);
+        return ResponseEntity.accepted().body(new DispatchWebhookResponse(submitted.eventId(), submitted.status()));
     }
 
     @GetMapping("/webhooks/{eventId}")

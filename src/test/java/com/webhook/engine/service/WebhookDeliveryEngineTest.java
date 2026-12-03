@@ -236,28 +236,38 @@ class WebhookDeliveryEngineTest {
         );
 
         WebhookEvent event = new WebhookEvent(
-                "evt-idem", "ep-1", "order.paid", "{}",
+                "evt-idem", "ep-1", "order.paid", "{\"amount\":10}",
                 Map.of(), 0, DeliveryStatus.PENDING, clock.instant(), null, null
         );
         engine.submit(event, "idem-key-1");
 
+        // Same key + different payload -> DuplicateEventException
+        WebhookEvent conflicting = new WebhookEvent(
+                "evt-idem-conflict", "ep-1", "order.paid", "{\"amount\":999}",
+                Map.of(), 0, DeliveryStatus.PENDING, clock.instant(), null, null
+        );
         org.junit.jupiter.api.Assertions.assertThrows(
                 DuplicateEventException.class,
-                () -> engine.submit(event, "idem-key-1")
+                () -> engine.submit(conflicting, "idem-key-1")
         );
 
         // First delivery fails with maxAttempts=1 -> DEAD_LETTER
         assertEquals(DeliveryStatus.DEAD_LETTER, engine.deliver(event).resultingStatus());
         assertEquals(1.0, registry.counter("webhook.delivery.dlq").count());
 
-        // Replay DLQ -> reset to PENDING and re-enqueued -> second delivery succeeds
+        // Stale duplicate message cannot regress terminal DEAD_LETTER state
+        assertEquals(DeliveryStatus.DEAD_LETTER, engine.deliver(event).resultingStatus());
+
+        // Replay DLQ -> increments replayGeneration, preserves attempt history, second delivery succeeds
         int replayed = engine.replayDeadLetters("ep-1");
         assertEquals(1, replayed);
 
         WebhookEvent reset = repository.findEventById("evt-idem").orElseThrow();
         assertEquals(DeliveryStatus.PENDING, reset.status());
+        assertEquals(1, reset.replayGeneration());
         assertTrue(engine.deliver(reset).delivered());
         assertEquals(1.0, registry.counter("webhook.delivery.success").count());
+        assertEquals(2, repository.findAttemptsByEventId("evt-idem").size());
     }
 
     @Test
@@ -270,6 +280,7 @@ class WebhookDeliveryEngineTest {
                 return repository.findEndpointById(id);
             }
             @Override public void saveEvent(WebhookEvent ev) { repository.saveEvent(ev); }
+            @Override public boolean transitionEventState(WebhookEvent cur, WebhookEvent nxt) { return repository.transitionEventState(cur, nxt); }
             @Override public java.util.Optional<WebhookEvent> findEventById(String id) { return repository.findEventById(id); }
             @Override public java.util.List<WebhookEvent> findEventsByStatus(DeliveryStatus s) { return repository.findEventsByStatus(s); }
             @Override public void recordAttempt(com.webhook.engine.domain.DeliveryAttempt a) { repository.recordAttempt(a); }
@@ -292,7 +303,10 @@ class WebhookDeliveryEngineTest {
 
         // After 31s TTL expiry, next lookup refreshes from repository
         clock.advance(Duration.ofSeconds(31));
-        engine.deliver(event);
+        WebhookEvent event2 = new WebhookEvent(
+                "evt-cache-2", "ep-1", "ping", "{}", Map.of(), 0, DeliveryStatus.PENDING, clock.instant(), null, null
+        );
+        engine.deliver(event2);
         assertEquals(2, lookups.get());
     }
 

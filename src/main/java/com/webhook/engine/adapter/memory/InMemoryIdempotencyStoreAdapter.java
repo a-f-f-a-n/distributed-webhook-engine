@@ -11,8 +11,10 @@ import java.util.concurrent.ConcurrentMap;
 
 public class InMemoryIdempotencyStoreAdapter implements IdempotencyStorePort {
 
+    private record Entry(String fingerprint, String eventId, Instant expiresAt) {}
+
     private final Clock clock;
-    private final ConcurrentMap<String, Instant> entries = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, Entry> entries = new ConcurrentHashMap<>();
 
     public InMemoryIdempotencyStoreAdapter() {
         this(Clock.systemUTC());
@@ -23,20 +25,35 @@ public class InMemoryIdempotencyStoreAdapter implements IdempotencyStorePort {
     }
 
     @Override
-    public boolean tryAcquire(String idempotencyKey, Duration ttl) {
+    public AcquireResult tryAcquire(
+            String tenantId,
+            String idempotencyKey,
+            String requestFingerprint,
+            String eventId,
+            Duration ttl) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(idempotencyKey, "idempotencyKey must not be null");
+        Objects.requireNonNull(requestFingerprint, "requestFingerprint must not be null");
+        Objects.requireNonNull(eventId, "eventId must not be null");
         Objects.requireNonNull(ttl, "ttl must not be null");
+
         Instant now = clock.instant();
         Instant expiresAt = now.plus(ttl);
+        String compositeKey = tenantId + "::" + idempotencyKey;
 
-        final boolean[] acquired = {false};
-        entries.compute(idempotencyKey, (k, existingExpiry) -> {
-            if (existingExpiry == null || !existingExpiry.isAfter(now)) {
-                acquired[0] = true;
-                return expiresAt;
+        final AcquireResult[] result = new AcquireResult[1];
+        entries.compute(compositeKey, (k, existing) -> {
+            if (existing == null || !existing.expiresAt().isAfter(now)) {
+                result[0] = AcquireResult.acquired();
+                return new Entry(requestFingerprint, eventId, expiresAt);
             }
-            return existingExpiry;
+            if (existing.fingerprint().equals(requestFingerprint)) {
+                result[0] = AcquireResult.replay(existing.eventId());
+            } else {
+                result[0] = AcquireResult.conflict();
+            }
+            return existing;
         });
-        return acquired[0];
+        return result[0];
     }
 }

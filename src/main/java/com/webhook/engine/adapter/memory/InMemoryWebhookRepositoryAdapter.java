@@ -35,6 +35,27 @@ public class InMemoryWebhookRepositoryAdapter implements WebhookRepositoryPort {
     }
 
     @Override
+    public boolean transitionEventState(WebhookEvent expectedCurrent, WebhookEvent next) {
+        final boolean[] transitioned = {false};
+        events.compute(expectedCurrent.eventId(), (id, current) -> {
+            if (current == null) {
+                return null;
+            }
+            if (current.status() == DeliveryStatus.DELIVERED || current.status() == DeliveryStatus.DEAD_LETTER) {
+                if (next.status() != DeliveryStatus.PENDING) {
+                    return current;
+                }
+            }
+            if (current.version() != expectedCurrent.version()) {
+                return current;
+            }
+            transitioned[0] = true;
+            return next;
+        });
+        return transitioned[0];
+    }
+
+    @Override
     public Optional<WebhookEvent> findEventById(String eventId) {
         return Optional.ofNullable(events.get(eventId));
     }

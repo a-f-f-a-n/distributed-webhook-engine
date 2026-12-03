@@ -7,25 +7,36 @@ import com.webhook.engine.domain.DeliveryAttempt;
 import com.webhook.engine.domain.DeliveryStatus;
 import com.webhook.engine.domain.WebhookEndpoint;
 import com.webhook.engine.domain.WebhookEvent;
+import com.webhook.engine.port.IdempotencyStorePort;
+import com.webhook.engine.port.OutboxPort;
 import com.webhook.engine.port.WebhookRepositoryPort;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.sql.Timestamp;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
-public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort {
+public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, OutboxPort, IdempotencyStorePort {
 
     private final JdbcTemplate jdbc;
     private final ObjectMapper objectMapper;
+    private final Clock clock;
 
     public PostgresWebhookRepositoryAdapter(JdbcTemplate jdbc, ObjectMapper objectMapper) {
+        this(jdbc, objectMapper, Clock.systemUTC());
+    }
+
+    public PostgresWebhookRepositoryAdapter(JdbcTemplate jdbc, ObjectMapper objectMapper, Clock clock) {
         this.jdbc = Objects.requireNonNull(jdbc, "jdbc must not be null");
         this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper must not be null");
+        this.clock = Objects.requireNonNull(clock, "clock must not be null");
     }
 
     @Override
@@ -67,10 +78,12 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort {
     public void saveEvent(WebhookEvent event) {
         jdbc.update("""
                 INSERT INTO webhook_events
-                    (event_id, endpoint_id, event_type, payload, headers_json, attempt_count, status, created_at, next_attempt_at, last_error)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (event_id, endpoint_id, event_type, payload, headers_json, attempt_count, replay_generation, version, status, created_at, next_attempt_at, last_error)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (event_id) DO UPDATE SET
                     attempt_count = EXCLUDED.attempt_count,
+                    replay_generation = EXCLUDED.replay_generation,
+                    version = EXCLUDED.version,
                     status = EXCLUDED.status,
                     next_attempt_at = EXCLUDED.next_attempt_at,
                     last_error = EXCLUDED.last_error
@@ -81,6 +94,8 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort {
                 event.payload(),
                 serializeHeaders(event.headers()),
                 event.attemptCount(),
+                event.replayGeneration(),
+                event.version(),
                 event.status().name(),
                 Timestamp.from(event.createdAt()),
                 event.nextAttemptAt() != null ? Timestamp.from(event.nextAttemptAt()) : null,
@@ -89,9 +104,35 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort {
     }
 
     @Override
+    public boolean transitionEventState(WebhookEvent expectedCurrent, WebhookEvent next) {
+        int updated = jdbc.update("""
+                UPDATE webhook_events
+                SET attempt_count = ?,
+                    replay_generation = ?,
+                    version = ?,
+                    status = ?,
+                    next_attempt_at = ?,
+                    last_error = ?
+                WHERE event_id = ?
+                  AND version = ?
+                  AND status NOT IN ('DELIVERED', 'DEAD_LETTER')
+                """,
+                next.attemptCount(),
+                next.replayGeneration(),
+                next.version(),
+                next.status().name(),
+                next.nextAttemptAt() != null ? Timestamp.from(next.nextAttemptAt()) : null,
+                next.lastError(),
+                expectedCurrent.eventId(),
+                expectedCurrent.version()
+        );
+        return updated > 0;
+    }
+
+    @Override
     public Optional<WebhookEvent> findEventById(String eventId) {
         List<WebhookEvent> results = jdbc.query(
-                "SELECT event_id, endpoint_id, event_type, payload, headers_json, attempt_count, status, created_at, next_attempt_at, last_error FROM webhook_events WHERE event_id = ?",
+                "SELECT event_id, endpoint_id, event_type, payload, headers_json, attempt_count, replay_generation, version, status, created_at, next_attempt_at, last_error FROM webhook_events WHERE event_id = ?",
                 eventMapper(),
                 eventId
         );
@@ -101,7 +142,7 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort {
     @Override
     public List<WebhookEvent> findEventsByStatus(DeliveryStatus status) {
         return jdbc.query(
-                "SELECT event_id, endpoint_id, event_type, payload, headers_json, attempt_count, status, created_at, next_attempt_at, last_error FROM webhook_events WHERE status = ?",
+                "SELECT event_id, endpoint_id, event_type, payload, headers_json, attempt_count, replay_generation, version, status, created_at, next_attempt_at, last_error FROM webhook_events WHERE status = ?",
                 eventMapper(),
                 status.name()
         );
@@ -111,10 +152,11 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort {
     public void recordAttempt(DeliveryAttempt attempt) {
         jdbc.update("""
                 INSERT INTO webhook_delivery_attempts
-                    (event_id, attempt_number, http_status_code, success, error_message, latency_ms, attempted_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (event_id, replay_generation, attempt_number, http_status_code, success, error_message, latency_ms, attempted_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 attempt.eventId(),
+                attempt.replayGeneration(),
                 attempt.attemptNumber(),
                 attempt.httpStatusCode(),
                 attempt.success(),
@@ -127,9 +169,10 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort {
     @Override
     public List<DeliveryAttempt> findAttemptsByEventId(String eventId) {
         return jdbc.query(
-                "SELECT event_id, attempt_number, http_status_code, success, error_message, latency_ms, attempted_at FROM webhook_delivery_attempts WHERE event_id = ? ORDER BY attempt_number ASC",
+                "SELECT event_id, replay_generation, attempt_number, http_status_code, success, error_message, latency_ms, attempted_at FROM webhook_delivery_attempts WHERE event_id = ? ORDER BY replay_generation ASC, attempt_number ASC",
                 (rs, rowNum) -> new DeliveryAttempt(
                         rs.getString("event_id"),
+                        rs.getInt("replay_generation"),
                         rs.getInt("attempt_number"),
                         rs.getInt("http_status_code"),
                         rs.getBoolean("success"),
@@ -138,6 +181,108 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort {
                         rs.getTimestamp("attempted_at").toInstant()
                 ),
                 eventId
+        );
+    }
+
+    @Override
+    @Transactional
+    public AcquireResult tryAcquire(
+            String tenantId,
+            String idempotencyKey,
+            String requestFingerprint,
+            String eventId,
+            Duration ttl) {
+        Instant now = clock.instant();
+        Instant expiresAt = now.plus(ttl);
+        jdbc.update(
+                "DELETE FROM webhook_idempotency WHERE tenant_id = ? AND idempotency_key = ? AND expires_at <= ?",
+                tenantId, idempotencyKey, Timestamp.from(now)
+        );
+        int inserted = jdbc.update("""
+                INSERT INTO webhook_idempotency (tenant_id, idempotency_key, request_fingerprint, event_id, expires_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
+                """,
+                tenantId, idempotencyKey, requestFingerprint, eventId, Timestamp.from(expiresAt)
+        );
+        if (inserted > 0) {
+            return AcquireResult.acquired();
+        }
+        List<Map<String, Object>> existing = jdbc.queryForList(
+                "SELECT request_fingerprint, event_id FROM webhook_idempotency WHERE tenant_id = ? AND idempotency_key = ?",
+                tenantId, idempotencyKey
+        );
+        if (!existing.isEmpty()) {
+            String fp = (String) existing.getFirst().get("request_fingerprint");
+            String existingEventId = (String) existing.getFirst().get("event_id");
+            if (requestFingerprint.equals(fp)) {
+                return AcquireResult.replay(existingEventId);
+            }
+        }
+        return AcquireResult.conflict();
+    }
+
+    @Override
+    public void append(Destination destination, int delaySeconds, WebhookEvent event) {
+        Instant now = clock.instant();
+        jdbc.update("""
+                INSERT INTO webhook_outbox (event_id, destination, delay_seconds, payload_json, status, attempts, available_at, created_at)
+                VALUES (?, ?, ?, ?, 'PENDING', 0, ?, ?)
+                """,
+                event.eventId(),
+                destination.name(),
+                delaySeconds,
+                serializeEvent(event),
+                Timestamp.from(now),
+                Timestamp.from(now)
+        );
+    }
+
+    @Override
+    @Transactional
+    public List<OutboxEntry> claimBatch(int limit, Duration leaseDuration) {
+        Instant now = clock.instant();
+        Timestamp nowTs = Timestamp.from(now);
+        Timestamp leaseTs = Timestamp.from(now.plus(leaseDuration));
+
+        List<OutboxEntry> entries = jdbc.query("""
+                SELECT id, event_id, destination, delay_seconds, payload_json, attempts
+                FROM webhook_outbox
+                WHERE status = 'PENDING'
+                  AND available_at <= ?
+                  AND (locked_until IS NULL OR locked_until <= ?)
+                ORDER BY id ASC
+                LIMIT ?
+                FOR UPDATE SKIP LOCKED
+                """,
+                (rs, rowNum) -> new OutboxEntry(
+                        rs.getLong("id"),
+                        rs.getString("event_id"),
+                        Destination.valueOf(rs.getString("destination")),
+                        rs.getInt("delay_seconds"),
+                        deserializeEvent(rs.getString("payload_json")),
+                        rs.getInt("attempts")
+                ),
+                nowTs, nowTs, limit
+        );
+
+        for (OutboxEntry entry : entries) {
+            jdbc.update("UPDATE webhook_outbox SET locked_until = ? WHERE id = ?", leaseTs, entry.id());
+        }
+        return entries;
+    }
+
+    @Override
+    public void markSent(long outboxId) {
+        jdbc.update("UPDATE webhook_outbox SET status = 'SENT', locked_until = NULL WHERE id = ?", outboxId);
+    }
+
+    @Override
+    public void markFailed(long outboxId, Instant nextAvailableAt) {
+        jdbc.update(
+                "UPDATE webhook_outbox SET attempts = attempts + 1, available_at = ?, locked_until = NULL WHERE id = ?",
+                Timestamp.from(nextAvailableAt),
+                outboxId
         );
     }
 
@@ -164,12 +309,30 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort {
                     rs.getString("payload"),
                     deserializeHeaders(rs.getString("headers_json")),
                     rs.getInt("attempt_count"),
+                    rs.getInt("replay_generation"),
+                    rs.getLong("version"),
                     DeliveryStatus.valueOf(rs.getString("status")),
                     rs.getTimestamp("created_at").toInstant(),
                     nextTs != null ? nextTs.toInstant() : null,
                     rs.getString("last_error")
             );
         };
+    }
+
+    private String serializeEvent(WebhookEvent event) {
+        try {
+            return objectMapper.writeValueAsString(event);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Failed to serialize WebhookEvent", e);
+        }
+    }
+
+    private WebhookEvent deserializeEvent(String json) {
+        try {
+            return objectMapper.readValue(json, WebhookEvent.class);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Failed to deserialize WebhookEvent", e);
+        }
     }
 
     private String serializeHeaders(Map<String, String> headers) {

@@ -7,6 +7,7 @@ import com.webhook.engine.domain.DeliveryStatus;
 import com.webhook.engine.domain.WebhookEndpoint;
 import com.webhook.engine.domain.WebhookEvent;
 import com.webhook.engine.port.IdempotencyStorePort;
+import com.webhook.engine.port.OutboxPort;
 import com.webhook.engine.port.WebhookHttpClientPort;
 import com.webhook.engine.port.WebhookHttpClientPort.HttpResponse;
 import com.webhook.engine.port.WebhookQueuePort;
@@ -58,6 +59,7 @@ public class WebhookDeliveryEngine {
     private final DeficitRoundRobinScheduler<QueueMessage> scheduler;
     private final IdempotencyStorePort idempotencyStore;
     private final Semaphore inFlightSemaphore;
+    private final OutboxPort outbox;
     private final int maxAttempts;
     private final Clock clock;
     private final java.util.concurrent.ConcurrentMap<String, CachedEndpoint> endpointCache =
@@ -84,7 +86,7 @@ public class WebhookDeliveryEngine {
             Clock clock) {
         this(repository, queue, httpClient, hmacSigner, rateLimiter, circuitBreaker, backoff,
                 new DeficitRoundRobinScheduler<>(), new InMemoryIdempotencyStoreAdapter(clock),
-                new SimpleMeterRegistry(), maxAttempts, DEFAULT_MAX_IN_FLIGHT, clock);
+                null, new SimpleMeterRegistry(), maxAttempts, DEFAULT_MAX_IN_FLIGHT, clock);
     }
 
     public WebhookDeliveryEngine(
@@ -101,7 +103,7 @@ public class WebhookDeliveryEngine {
             int maxAttempts,
             Clock clock) {
         this(repository, queue, httpClient, hmacSigner, rateLimiter, circuitBreaker, backoff,
-                scheduler, idempotencyStore, meterRegistry, maxAttempts, DEFAULT_MAX_IN_FLIGHT, clock);
+                scheduler, idempotencyStore, null, meterRegistry, maxAttempts, DEFAULT_MAX_IN_FLIGHT, clock);
     }
 
     public WebhookDeliveryEngine(
@@ -114,6 +116,7 @@ public class WebhookDeliveryEngine {
             ExponentialBackoffJitter backoff,
             DeficitRoundRobinScheduler<QueueMessage> scheduler,
             IdempotencyStorePort idempotencyStore,
+            OutboxPort outbox,
             MeterRegistry meterRegistry,
             int maxAttempts,
             int maxInFlightDeliveries,
@@ -127,6 +130,7 @@ public class WebhookDeliveryEngine {
         this.backoff = Objects.requireNonNull(backoff);
         this.scheduler = Objects.requireNonNull(scheduler);
         this.idempotencyStore = Objects.requireNonNull(idempotencyStore);
+        this.outbox = outbox;
         if (maxAttempts <= 0) {
             throw new IllegalArgumentException("maxAttempts must be > 0");
         }
@@ -151,16 +155,21 @@ public class WebhookDeliveryEngine {
     }
 
     public WebhookEvent submit(WebhookEvent event, String idempotencyKey) {
-        resolveEndpoint(event.endpointId())
+        WebhookEndpoint endpoint = resolveEndpoint(event.endpointId())
                 .orElseThrow(() -> new IllegalArgumentException("Unknown endpoint: " + event.endpointId()));
         if (idempotencyKey != null && !idempotencyKey.isBlank()) {
-            boolean acquired = idempotencyStore.tryAcquire(idempotencyKey, IDEMPOTENCY_TTL);
-            if (!acquired) {
+            String fingerprint = computeFingerprint(event.endpointId(), event.eventType(), event.payload());
+            IdempotencyStorePort.AcquireResult result = idempotencyStore.tryAcquire(
+                    endpoint.tenantId(), idempotencyKey, fingerprint, event.eventId(), IDEMPOTENCY_TTL);
+            if (result.outcome() == IdempotencyStorePort.Outcome.CONFLICT) {
                 throw new DuplicateEventException(idempotencyKey);
+            }
+            if (result.outcome() == IdempotencyStorePort.Outcome.REPLAY) {
+                return repository.findEventById(result.existingEventId()).orElse(event);
             }
         }
         repository.saveEvent(event);
-        queue.enqueue(event);
+        publishToQueueOrOutbox(OutboxPort.Destination.MAIN, 0, event);
         return event;
     }
 
@@ -171,20 +180,9 @@ public class WebhookDeliveryEngine {
             if (endpointIdFilter != null && !endpointIdFilter.isBlank() && !endpointIdFilter.equals(dead.endpointId())) {
                 continue;
             }
-            WebhookEvent reset = new WebhookEvent(
-                    dead.eventId(),
-                    dead.endpointId(),
-                    dead.eventType(),
-                    dead.payload(),
-                    dead.headers(),
-                    0,
-                    DeliveryStatus.PENDING,
-                    dead.createdAt(),
-                    null,
-                    null
-            );
+            WebhookEvent reset = dead.withReplay();
             repository.saveEvent(reset);
-            queue.enqueue(reset);
+            publishToQueueOrOutbox(OutboxPort.Destination.MAIN, 0, reset);
             replayed++;
         }
         return replayed;
@@ -236,54 +234,65 @@ public class WebhookDeliveryEngine {
         }
     }
 
-    public DeliveryResult deliver(WebhookEvent event) {
-        WebhookEndpoint endpoint = resolveEndpoint(event.endpointId()).orElse(null);
+    public DeliveryResult deliver(WebhookEvent incoming) {
+        WebhookEvent current = repository.findEventById(incoming.eventId()).orElse(incoming);
+        if (current.status() == DeliveryStatus.DELIVERED || current.status() == DeliveryStatus.DEAD_LETTER) {
+            log.debug("Skipping stale message for terminal event {} (status={})", current.eventId(), current.status());
+            return current.status() == DeliveryStatus.DELIVERED
+                    ? DeliveryResult.success(200)
+                    : DeliveryResult.deadLettered(0, current.lastError());
+        }
+
+        WebhookEndpoint endpoint = resolveEndpoint(current.endpointId()).orElse(null);
         if (endpoint == null || !endpoint.enabled()) {
             String reason = endpoint == null ? "Endpoint not found" : "Endpoint disabled";
-            WebhookEvent dead = event.withDeadLetter(event.attemptCount(), reason);
-            repository.saveEvent(dead);
-            queue.enqueueDeadLetter(dead);
-            dlqCounter.increment();
+            WebhookEvent dead = current.withDeadLetter(current.attemptCount(), reason);
+            if (repository.transitionEventState(current, dead)) {
+                publishToQueueOrOutbox(OutboxPort.Destination.DLQ, 0, dead);
+                dlqCounter.increment();
+            }
             return DeliveryResult.deadLettered(0, reason);
         }
 
         if (!circuitBreaker.allowRequest(endpoint.id())) {
             circuitOpenCounter.increment();
-            return scheduleRetryOrDeadLetter(event, 0, "Circuit breaker OPEN for endpoint " + endpoint.id(), false);
+            return scheduleRetryOrDeadLetter(current, 0, "Circuit breaker OPEN for endpoint " + endpoint.id(), false);
         }
 
         if (!rateLimiter.tryAcquire(endpoint.id(), endpoint.burstCapacity(), endpoint.maxRequestsPerSecond())) {
             rateLimitedCounter.increment();
             Duration delay = Duration.ofSeconds(1);
-            WebhookEvent rescheduled = event.withRetry(event.attemptCount(), clock.instant().plus(delay), "Rate limit exceeded");
-            repository.saveEvent(rescheduled);
-            queue.enqueueDelayed(rescheduled, delay);
+            WebhookEvent rescheduled = current.withRetry(current.attemptCount(), clock.instant().plus(delay), "Rate limit exceeded");
+            if (repository.transitionEventState(current, rescheduled)) {
+                publishToQueueOrOutbox(OutboxPort.Destination.MAIN, (int) delay.toSeconds(), rescheduled);
+            }
             return DeliveryResult.retryScheduled(429, "Rate limit exceeded");
         }
 
         Instant now = clock.instant();
-        String signature = hmacSigner.sign(endpoint.signingSecret(), now, event.payload());
+        String signature = hmacSigner.sign(endpoint.signingSecret(), now, current.payload());
 
-        Map<String, String> headers = new HashMap<>(event.headers());
+        Map<String, String> headers = new HashMap<>(current.headers());
         headers.put(HEADER_SIGNATURE, signature);
-        headers.put(HEADER_EVENT_ID, event.eventId());
-        headers.put(HEADER_EVENT_TYPE, event.eventType());
+        headers.put(HEADER_EVENT_ID, current.eventId());
+        headers.put(HEADER_EVENT_TYPE, current.eventType());
         headers.put(HEADER_TIMESTAMP, Long.toString(now.getEpochSecond()));
 
         long startNanos = System.nanoTime();
-        HttpResponse response = httpClient.post(endpoint.targetUrl(), event.payload(), headers);
+        HttpResponse response = httpClient.post(endpoint.targetUrl(), current.payload(), headers);
         long elapsedNanos = System.nanoTime() - startNanos;
         Duration latency = Duration.ofNanos(elapsedNanos);
         deliveryTimer.record(elapsedNanos, TimeUnit.NANOSECONDS);
 
-        int nextAttemptNumber = event.attemptCount() + 1;
+        int nextAttemptNumber = current.attemptCount() + 1;
         boolean success = response.is2xx();
         String error = success ? null : (response.errorMessage() != null
                 ? response.errorMessage()
                 : "HTTP " + response.statusCode());
 
         repository.recordAttempt(new DeliveryAttempt(
-                event.eventId(),
+                current.eventId(),
+                current.replayGeneration(),
                 nextAttemptNumber,
                 response.statusCode(),
                 success,
@@ -295,24 +304,25 @@ public class WebhookDeliveryEngine {
         if (success) {
             successCounter.increment();
             circuitBreaker.recordSuccess(endpoint.id());
-            WebhookEvent delivered = event.withDelivered();
-            repository.saveEvent(delivered);
-            log.debug("Delivered webhook event {} to {} on attempt {}", event.eventId(), endpoint.targetUrl(), nextAttemptNumber);
+            WebhookEvent delivered = current.withDelivered();
+            repository.transitionEventState(current, delivered);
+            log.debug("Delivered webhook event {} to {} on attempt {}", current.eventId(), endpoint.targetUrl(), nextAttemptNumber);
             return DeliveryResult.success(response.statusCode());
         }
 
         failureCounter.increment();
         if (!isRetryableStatus(response.statusCode())) {
-            WebhookEvent dead = event.withDeadLetter(nextAttemptNumber, "Permanent failure: " + error);
-            repository.saveEvent(dead);
-            queue.enqueueDeadLetter(dead);
-            dlqCounter.increment();
-            log.warn("Permanent HTTP {} for event {}; moved directly to DLQ", response.statusCode(), event.eventId());
+            WebhookEvent dead = current.withDeadLetter(nextAttemptNumber, "Permanent failure: " + error);
+            if (repository.transitionEventState(current, dead)) {
+                publishToQueueOrOutbox(OutboxPort.Destination.DLQ, 0, dead);
+                dlqCounter.increment();
+            }
+            log.warn("Permanent HTTP {} for event {}; moved directly to DLQ", response.statusCode(), current.eventId());
             return DeliveryResult.deadLettered(response.statusCode(), error);
         }
 
         circuitBreaker.recordFailure(endpoint.id());
-        return scheduleRetryOrDeadLetter(event, response.statusCode(), error, true);
+        return scheduleRetryOrDeadLetter(current, response.statusCode(), error, true);
     }
 
     static boolean isRetryableStatus(int statusCode) {
@@ -326,20 +336,47 @@ public class WebhookDeliveryEngine {
         int nextAttemptCount = incrementAttempt ? event.attemptCount() + 1 : event.attemptCount();
         if (nextAttemptCount >= maxAttempts) {
             WebhookEvent dead = event.withDeadLetter(nextAttemptCount, error);
-            repository.saveEvent(dead);
-            queue.enqueueDeadLetter(dead);
-            dlqCounter.increment();
-            log.warn("Moved webhook event {} to DLQ after {} attempts: {}", event.eventId(), nextAttemptCount, error);
+            if (repository.transitionEventState(event, dead)) {
+                publishToQueueOrOutbox(OutboxPort.Destination.DLQ, 0, dead);
+                dlqCounter.increment();
+                log.warn("Moved webhook event {} to DLQ after {} attempts: {}", event.eventId(), nextAttemptCount, error);
+            }
             return DeliveryResult.deadLettered(statusCode, error);
         }
 
         Duration delay = backoff.nextDelay(nextAttemptCount - 1 < 0 ? 0 : nextAttemptCount - 1);
         Instant nextAttemptAt = clock.instant().plus(delay);
         WebhookEvent retryEvent = event.withRetry(nextAttemptCount, nextAttemptAt, error);
-        repository.saveEvent(retryEvent);
-        queue.enqueueDelayed(retryEvent, delay);
-        log.info("Scheduled retry {} for webhook event {} in {} ms: {}", nextAttemptCount, event.eventId(), delay.toMillis(), error);
+        if (repository.transitionEventState(event, retryEvent)) {
+            publishToQueueOrOutbox(OutboxPort.Destination.MAIN, (int) delay.toSeconds(), retryEvent);
+            log.info("Scheduled retry {} for webhook event {} in {} ms: {}", nextAttemptCount, event.eventId(), delay.toMillis(), error);
+        }
         return DeliveryResult.retryScheduled(statusCode, error);
+    }
+
+    private void publishToQueueOrOutbox(OutboxPort.Destination destination, int delaySeconds, WebhookEvent event) {
+        if (outbox != null) {
+            outbox.append(destination, delaySeconds, event);
+            return;
+        }
+        if (destination == OutboxPort.Destination.DLQ) {
+            queue.enqueueDeadLetter(event);
+        } else if (delaySeconds > 0) {
+            queue.enqueueDelayed(event, Duration.ofSeconds(delaySeconds));
+        } else {
+            queue.enqueue(event);
+        }
+    }
+
+    static String computeFingerprint(String endpointId, String eventType, String payload) {
+        try {
+            var digest = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest((endpointId + "|" + eventType + "|" + payload)
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return java.util.HexFormat.of().formatHex(hash);
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
     }
 
     public void invalidateEndpointCache(String endpointId) {

@@ -94,6 +94,8 @@ public class DynamoDbWebhookRepositoryAdapter implements WebhookRepositoryPort {
         item.put("payload", AttributeValue.fromS(event.payload()));
         item.put("headers", AttributeValue.fromS(serializeHeaders(event.headers())));
         item.put("attemptCount", AttributeValue.fromN(Integer.toString(event.attemptCount())));
+        item.put("replayGeneration", AttributeValue.fromN(Integer.toString(event.replayGeneration())));
+        item.put("version", AttributeValue.fromN(Long.toString(event.version())));
         item.put("status", AttributeValue.fromS(event.status().name()));
         item.put("createdAt", AttributeValue.fromS(event.createdAt().toString()));
         if (event.nextAttemptAt() != null) {
@@ -107,6 +109,44 @@ public class DynamoDbWebhookRepositoryAdapter implements WebhookRepositoryPort {
                 .tableName(eventsTable)
                 .item(item)
                 .build());
+    }
+
+    @Override
+    public boolean transitionEventState(WebhookEvent expectedCurrent, WebhookEvent next) {
+        Map<String, AttributeValue> item = new HashMap<>();
+        item.put("eventId", AttributeValue.fromS(next.eventId()));
+        item.put("endpointId", AttributeValue.fromS(next.endpointId()));
+        item.put("eventType", AttributeValue.fromS(next.eventType()));
+        item.put("payload", AttributeValue.fromS(next.payload()));
+        item.put("headers", AttributeValue.fromS(serializeHeaders(next.headers())));
+        item.put("attemptCount", AttributeValue.fromN(Integer.toString(next.attemptCount())));
+        item.put("replayGeneration", AttributeValue.fromN(Integer.toString(next.replayGeneration())));
+        item.put("version", AttributeValue.fromN(Long.toString(next.version())));
+        item.put("status", AttributeValue.fromS(next.status().name()));
+        item.put("createdAt", AttributeValue.fromS(next.createdAt().toString()));
+        if (next.nextAttemptAt() != null) {
+            item.put("nextAttemptAt", AttributeValue.fromS(next.nextAttemptAt().toString()));
+        }
+        if (next.lastError() != null) {
+            item.put("lastError", AttributeValue.fromS(next.lastError()));
+        }
+
+        try {
+            dynamoDbClient.putItem(PutItemRequest.builder()
+                    .tableName(eventsTable)
+                    .item(item)
+                    .conditionExpression("version = :expectedVer AND #st <> :delivered AND #st <> :dlq")
+                    .expressionAttributeNames(Map.of("#st", "status"))
+                    .expressionAttributeValues(Map.of(
+                            ":expectedVer", AttributeValue.fromN(Long.toString(expectedCurrent.version())),
+                            ":delivered", AttributeValue.fromS(DeliveryStatus.DELIVERED.name()),
+                            ":dlq", AttributeValue.fromS(DeliveryStatus.DEAD_LETTER.name())
+                    ))
+                    .build());
+            return true;
+        } catch (software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException e) {
+            return false;
+        }
     }
 
     @Override
