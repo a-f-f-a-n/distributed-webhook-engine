@@ -21,6 +21,7 @@ public class OutboxPublisher {
 
     private static final Logger log = LoggerFactory.getLogger(OutboxPublisher.class);
     private static final Duration LEASE_DURATION = Duration.ofSeconds(30);
+    private static final int MAX_OUTBOX_ATTEMPTS = 10;
 
     private final OutboxPort outbox;
     private final WebhookQueuePort queue;
@@ -48,10 +49,16 @@ public class OutboxPublisher {
                 outbox.markSent(entry.id());
                 published++;
             } catch (RuntimeException ex) {
-                long backoffSeconds = Math.min(60, 1L << Math.min(entry.attempts(), 6));
-                outbox.markFailed(entry.id(), clock.instant().plusSeconds(backoffSeconds));
-                log.warn("Failed to publish outbox entry {} (eventId={}); rescheduled in {}s",
-                        entry.id(), entry.eventId(), backoffSeconds, ex);
+                if (entry.attempts() + 1 >= MAX_OUTBOX_ATTEMPTS) {
+                    outbox.markDead(entry.id());
+                    log.error("Outbox entry {} (eventId={}) exceeded {} attempts; marked FAILED",
+                            entry.id(), entry.eventId(), MAX_OUTBOX_ATTEMPTS, ex);
+                } else {
+                    long backoffSeconds = Math.min(60, 1L << Math.min(entry.attempts(), 6));
+                    outbox.markFailed(entry.id(), clock.instant().plusSeconds(backoffSeconds));
+                    log.warn("Failed to publish outbox entry {} (eventId={}); rescheduled in {}s",
+                            entry.id(), entry.eventId(), backoffSeconds, ex);
+                }
             }
         }
         return published;

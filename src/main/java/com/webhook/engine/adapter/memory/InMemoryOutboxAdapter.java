@@ -92,6 +92,15 @@ public class InMemoryOutboxAdapter implements OutboxPort {
         }
     }
 
+    @Override
+    public synchronized void markDead(long outboxId) {
+        RecordEntry e = store.get(outboxId);
+        if (e != null) {
+            e.sent = true;
+            e.lockedUntil = null;
+        }
+    }
+
     public synchronized int pendingCount() {
         return (int) store.values().stream().filter(e -> !e.sent).count();
     }

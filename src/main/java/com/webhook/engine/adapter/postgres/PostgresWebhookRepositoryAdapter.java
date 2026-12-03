@@ -313,15 +313,22 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
         Timestamp nowTs = Timestamp.from(now);
         Timestamp leaseTs = Timestamp.from(now.plus(leaseDuration));
 
-        List<OutboxEntry> entries = jdbc.query("""
-                SELECT id, event_id, destination, delay_seconds, payload_json, attempts
-                FROM webhook_outbox
-                WHERE status = 'PENDING'
-                  AND available_at <= ?
-                  AND (locked_until IS NULL OR locked_until <= ?)
-                ORDER BY id ASC
-                LIMIT ?
-                FOR UPDATE SKIP LOCKED
+        return jdbc.query("""
+                WITH claimed AS (
+                    SELECT id
+                    FROM webhook_outbox
+                    WHERE status = 'PENDING'
+                      AND available_at <= ?
+                      AND (locked_until IS NULL OR locked_until <= ?)
+                    ORDER BY id ASC
+                    LIMIT ?
+                    FOR UPDATE SKIP LOCKED
+                )
+                UPDATE webhook_outbox o
+                SET locked_until = ?
+                FROM claimed
+                WHERE o.id = claimed.id
+                RETURNING o.id, o.event_id, o.destination, o.delay_seconds, o.payload_json, o.attempts
                 """,
                 (rs, rowNum) -> new OutboxEntry(
                         rs.getLong("id"),
@@ -331,13 +338,8 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
                         deserializeEvent(rs.getString("payload_json")),
                         rs.getInt("attempts")
                 ),
-                nowTs, nowTs, limit
+                nowTs, nowTs, limit, leaseTs
         );
-
-        for (OutboxEntry entry : entries) {
-            jdbc.update("UPDATE webhook_outbox SET locked_until = ? WHERE id = ?", leaseTs, entry.id());
-        }
-        return entries;
     }
 
     @Override
@@ -352,6 +354,11 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
                 Timestamp.from(nextAvailableAt),
                 outboxId
         );
+    }
+
+    @Override
+    public void markDead(long outboxId) {
+        jdbc.update("UPDATE webhook_outbox SET status = 'FAILED', locked_until = NULL WHERE id = ?", outboxId);
     }
 
     private RowMapper<WebhookEndpoint> endpointMapper() {

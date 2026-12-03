@@ -55,4 +55,29 @@ class OutboxPublisherTest {
         assertEquals(0, outbox.pendingCount());
         assertEquals(1, delegateQueue.poll(10).size());
     }
+
+    @Test
+    void marksOutboxEntryDeadAfterMaxAttempts() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-03T12:00:00Z"));
+        InMemoryOutboxAdapter outbox = new InMemoryOutboxAdapter(clock);
+        WebhookQueuePort brokenQueue = new WebhookQueuePort() {
+            @Override public void enqueue(WebhookEvent event) { throw new RuntimeException("permanent error"); }
+            @Override public void enqueueDelayed(WebhookEvent event, Duration delay) {}
+            @Override public void enqueueDeadLetter(WebhookEvent event) {}
+            @Override public List<QueueMessage> poll(int maxMessages) { return List.of(); }
+            @Override public void acknowledge(String receiptHandle) {}
+        };
+
+        OutboxPublisher publisher = new OutboxPublisher(outbox, brokenQueue, clock);
+        outbox.append(Destination.MAIN, 0, new WebhookEvent(
+                "evt-dead-outbox", "ep-1", "ping", "{}", Map.of(), 0,
+                DeliveryStatus.PENDING, clock.instant(), null, null
+        ));
+
+        for (int i = 0; i < 10; i++) {
+            publisher.publishPendingBatch();
+            clock.advance(Duration.ofSeconds(120));
+        }
+        assertEquals(0, outbox.pendingCount());
+    }
 }

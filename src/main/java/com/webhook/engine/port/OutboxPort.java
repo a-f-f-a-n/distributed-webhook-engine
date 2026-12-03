@@ -30,4 +30,7 @@ public interface OutboxPort {
     void markSent(long outboxId);
 
     void markFailed(long outboxId, Instant nextAvailableAt);
+
+    default void markDead(long outboxId) {
+    }
 }
