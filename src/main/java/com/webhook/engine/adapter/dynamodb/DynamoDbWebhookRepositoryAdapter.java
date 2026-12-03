@@ -124,9 +124,10 @@ public class DynamoDbWebhookRepositoryAdapter implements WebhookRepositoryPort {
 
     @Override
     public List<WebhookEvent> findEventsByStatus(DeliveryStatus status) {
-        var response = dynamoDbClient.scan(software.amazon.awssdk.services.dynamodb.model.ScanRequest.builder()
+        QueryResponse response = dynamoDbClient.query(QueryRequest.builder()
                 .tableName(eventsTable)
-                .filterExpression("#st = :status")
+                .indexName("status-index")
+                .keyConditionExpression("#st = :status")
                 .expressionAttributeNames(Map.of("#st", "status"))
                 .expressionAttributeValues(Map.of(":status", AttributeValue.fromS(status.name())))
                 .build());

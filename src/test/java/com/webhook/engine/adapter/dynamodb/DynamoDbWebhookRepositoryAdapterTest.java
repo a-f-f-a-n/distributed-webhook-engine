@@ -103,4 +103,27 @@ class DynamoDbWebhookRepositoryAdapterTest {
         assertEquals(1, attempts.size());
         assertEquals(200, attempts.getFirst().httpStatusCode());
     }
+
+    @Test
+    void queriesEventsByStatusUsingGsi() {
+        when(dynamoDbClient.query(any(QueryRequest.class)))
+                .thenReturn(QueryResponse.builder().items(Map.of(
+                        "eventId", AttributeValue.fromS("evt-dlq"),
+                        "endpointId", AttributeValue.fromS("ep-1"),
+                        "eventType", AttributeValue.fromS("order.failed"),
+                        "payload", AttributeValue.fromS("{}"),
+                        "headers", AttributeValue.fromS("{}"),
+                        "attemptCount", AttributeValue.fromN("5"),
+                        "status", AttributeValue.fromS("DEAD_LETTER"),
+                        "createdAt", AttributeValue.fromS("2026-12-02T12:00:00Z")
+                )).build());
+
+        List<WebhookEvent> deadLetters = adapter.findEventsByStatus(DeliveryStatus.DEAD_LETTER);
+        assertEquals(1, deadLetters.size());
+        assertEquals("evt-dlq", deadLetters.getFirst().eventId());
+
+        ArgumentCaptor<QueryRequest> queryCaptor = ArgumentCaptor.forClass(QueryRequest.class);
+        verify(dynamoDbClient).query(queryCaptor.capture());
+        assertEquals("status-index", queryCaptor.getValue().indexName());
+    }
 }
