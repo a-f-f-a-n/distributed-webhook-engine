@@ -173,5 +173,21 @@ class WebhookControllerIntegrationTest {
         mockMvc.perform(post("/api/v1/dlq/replay")
                         .header("X-Api-Key", "dev-api-key"))
                 .andExpect(status().isOk());
+
+        // Tenant-b has 0 outbox stats and cannot replay tenant-default entries
+        MvcResult tenantBStats = mockMvc.perform(get("/api/v1/outbox/stats")
+                        .header("X-Api-Key", "tenant-b-key"))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode statsNode = objectMapper.readTree(tenantBStats.getResponse().getContentAsString());
+        assertEquals(0L, statsNode.get("pending").asLong());
+        assertEquals(0L, statsNode.get("failed").asLong());
+        assertEquals(0L, statsNode.get("sent").asLong());
+
+        MvcResult tenantBReplay = mockMvc.perform(post("/api/v1/outbox/replay")
+                        .header("X-Api-Key", "tenant-b-key"))
+                .andExpect(status().isOk())
+                .andReturn();
+        assertEquals(0, objectMapper.readTree(tenantBReplay.getResponse().getContentAsString()).get("replayed").asInt());
     }
 }

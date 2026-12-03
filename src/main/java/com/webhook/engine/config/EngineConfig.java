@@ -212,8 +212,8 @@ public class EngineConfig {
 
     @Bean
     @ConditionalOnMissingBean(OutboxPort.class)
-    public OutboxPort inMemoryOutboxAdapter(Clock clock) {
-        return new InMemoryOutboxAdapter(clock);
+    public OutboxPort inMemoryOutboxAdapter(Clock clock, WebhookRepositoryPort repository) {
+        return new InMemoryOutboxAdapter(clock, repository);
     }
 
     @Bean

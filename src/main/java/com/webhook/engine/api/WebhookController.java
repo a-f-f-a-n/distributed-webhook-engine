@@ -166,25 +166,25 @@ public class WebhookController {
 
     @GetMapping("/outbox/stats")
     public ResponseEntity<Map<String, Long>> outboxStats(HttpServletRequest httpRequest) {
-        requireTenant(httpRequest);
+        String tenantId = requireTenant(httpRequest);
         if (outbox == null) {
             return ResponseEntity.ok(Map.of("pending", 0L, "failed", 0L, "sent", 0L));
         }
         return ResponseEntity.ok(Map.of(
-                "pending", outbox.countByStatus("PENDING"),
-                "failed", outbox.countByStatus("FAILED"),
-                "sent", outbox.countByStatus("SENT")
+                "pending", outbox.countByStatus("PENDING", tenantId),
+                "failed", outbox.countByStatus("FAILED", tenantId),
+                "sent", outbox.countByStatus("SENT", tenantId)
         ));
     }
 
     @PostMapping("/outbox/replay")
     public ResponseEntity<Map<String, Object>> replayFailedOutbox(HttpServletRequest httpRequest) {
-        requireTenant(httpRequest);
+        String tenantId = requireTenant(httpRequest);
         if (outbox == null) {
             return ResponseEntity.ok(Map.of("replayed", 0, "failedRemaining", 0L));
         }
-        int replayed = outbox.replayFailedOutbox();
-        long failedRemaining = outbox.countByStatus("FAILED");
+        int replayed = outbox.replayFailedOutbox(tenantId);
+        long failedRemaining = outbox.countByStatus("FAILED", tenantId);
         return ResponseEntity.ok(Map.of("replayed", replayed, "failedRemaining", failedRemaining));
     }
 

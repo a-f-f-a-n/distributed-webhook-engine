@@ -371,11 +371,46 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
     }
 
     @Override
+    public int replayFailedOutbox(String tenantId) {
+        return jdbc.update(
+                """
+                UPDATE webhook_outbox o
+                SET status = 'PENDING', attempts = 0, available_at = ?, locked_until = NULL
+                FROM webhook_events e
+                JOIN webhook_endpoints ep ON e.endpoint_id = ep.id
+                WHERE o.event_id = e.event_id
+                  AND o.status = 'FAILED'
+                  AND ep.tenant_id = ?
+                """,
+                Timestamp.from(clock.instant()),
+                tenantId
+        );
+    }
+
+    @Override
     public long countByStatus(String status) {
         Long count = jdbc.queryForObject(
                 "SELECT COUNT(*) FROM webhook_outbox WHERE status = ?",
                 Long.class,
                 status
+        );
+        return count != null ? count : 0L;
+    }
+
+    @Override
+    public long countByStatus(String status, String tenantId) {
+        Long count = jdbc.queryForObject(
+                """
+                SELECT COUNT(*)
+                FROM webhook_outbox o
+                JOIN webhook_events e ON o.event_id = e.event_id
+                JOIN webhook_endpoints ep ON e.endpoint_id = ep.id
+                WHERE o.status = ?
+                  AND ep.tenant_id = ?
+                """,
+                Long.class,
+                status,
+                tenantId
         );
         return count != null ? count : 0L;
     }

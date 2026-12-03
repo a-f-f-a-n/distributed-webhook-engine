@@ -38,7 +38,15 @@ public interface OutboxPort {
         return 0;
     }
 
+    default int replayFailedOutbox(String tenantId) {
+        return 0;
+    }
+
     default long countByStatus(String status) {
+        return 0L;
+    }
+
+    default long countByStatus(String status, String tenantId) {
         return 0L;
     }
 }

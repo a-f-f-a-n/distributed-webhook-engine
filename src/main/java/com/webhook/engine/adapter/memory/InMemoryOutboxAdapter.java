@@ -2,6 +2,7 @@ package com.webhook.engine.adapter.memory;
 
 import com.webhook.engine.domain.WebhookEvent;
 import com.webhook.engine.port.OutboxPort;
+import com.webhook.engine.port.WebhookRepositoryPort;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -39,13 +40,19 @@ public class InMemoryOutboxAdapter implements OutboxPort {
     private final AtomicLong seq = new AtomicLong(1);
     private final ConcurrentMap<Long, RecordEntry> store = new ConcurrentHashMap<>();
     private final Clock clock;
+    private final WebhookRepositoryPort repository;
 
     public InMemoryOutboxAdapter() {
-        this(Clock.systemUTC());
+        this(Clock.systemUTC(), null);
     }
 
     public InMemoryOutboxAdapter(Clock clock) {
+        this(clock, null);
+    }
+
+    public InMemoryOutboxAdapter(Clock clock, WebhookRepositoryPort repository) {
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
+        this.repository = repository;
     }
 
     @Override
@@ -121,6 +128,23 @@ public class InMemoryOutboxAdapter implements OutboxPort {
     }
 
     @Override
+    public synchronized int replayFailedOutbox(String tenantId) {
+        Instant now = clock.instant();
+        int replayed = 0;
+        for (RecordEntry e : store.values()) {
+            if (e.dead && belongsToTenant(e, tenantId)) {
+                e.dead = false;
+                e.sent = false;
+                e.attempts = 0;
+                e.availableAt = now;
+                e.lockedUntil = null;
+                replayed++;
+            }
+        }
+        return replayed;
+    }
+
+    @Override
     public synchronized long countByStatus(String status) {
         return switch (status) {
             case "PENDING" -> store.values().stream().filter(e -> !e.sent && !e.dead).count();
@@ -128,6 +152,25 @@ public class InMemoryOutboxAdapter implements OutboxPort {
             case "SENT" -> store.values().stream().filter(e -> e.sent && !e.dead).count();
             default -> 0L;
         };
+    }
+
+    @Override
+    public synchronized long countByStatus(String status, String tenantId) {
+        return switch (status) {
+            case "PENDING" -> store.values().stream().filter(e -> !e.sent && !e.dead && belongsToTenant(e, tenantId)).count();
+            case "FAILED" -> store.values().stream().filter(e -> e.dead && belongsToTenant(e, tenantId)).count();
+            case "SENT" -> store.values().stream().filter(e -> e.sent && !e.dead && belongsToTenant(e, tenantId)).count();
+            default -> 0L;
+        };
+    }
+
+    private boolean belongsToTenant(RecordEntry entry, String tenantId) {
+        if (repository == null || tenantId == null || entry.event == null) {
+            return false;
+        }
+        return repository.findEndpointById(entry.event.endpointId())
+                .map(ep -> tenantId.equals(ep.tenantId()))
+                .orElse(false);
     }
 
     public synchronized int pendingCount() {
