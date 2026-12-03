@@ -4,6 +4,9 @@ import com.webhook.engine.port.OutboxPort;
 import com.webhook.engine.port.OutboxPort.Destination;
 import com.webhook.engine.port.OutboxPort.OutboxEntry;
 import com.webhook.engine.port.WebhookQueuePort;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -28,9 +31,18 @@ public class OutboxPublisher {
     private final Clock clock;
 
     public OutboxPublisher(OutboxPort outbox, WebhookQueuePort queue, Clock clock) {
+        this(outbox, queue, new SimpleMeterRegistry(), clock);
+    }
+
+    public OutboxPublisher(OutboxPort outbox, WebhookQueuePort queue, MeterRegistry meterRegistry, Clock clock) {
         this.outbox = Objects.requireNonNull(outbox);
         this.queue = Objects.requireNonNull(queue);
         this.clock = Objects.requireNonNull(clock);
+        Objects.requireNonNull(meterRegistry);
+        Gauge.builder("webhook.outbox.pending", outbox, o -> o.countByStatus("PENDING"))
+                .register(meterRegistry);
+        Gauge.builder("webhook.outbox.failed", outbox, o -> o.countByStatus("FAILED"))
+                .register(meterRegistry);
     }
 
     @Scheduled(fixedDelayString = "${webhook.outbox.poll-interval-ms:100}")

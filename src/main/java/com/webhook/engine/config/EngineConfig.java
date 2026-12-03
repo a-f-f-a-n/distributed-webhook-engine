@@ -216,8 +216,12 @@ public class EngineConfig {
     }
 
     @Bean
-    public OutboxPublisher outboxPublisher(OutboxPort outbox, WebhookQueuePort queue, Clock clock) {
-        return new OutboxPublisher(outbox, queue, clock);
+    public OutboxPublisher outboxPublisher(
+            OutboxPort outbox,
+            WebhookQueuePort queue,
+            MeterRegistry meterRegistry,
+            Clock clock) {
+        return new OutboxPublisher(outbox, queue, meterRegistry, clock);
     }
 
     @Bean

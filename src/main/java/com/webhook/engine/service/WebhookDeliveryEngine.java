@@ -19,6 +19,7 @@ import com.webhook.engine.resilience.ExponentialBackoffJitter;
 import com.webhook.engine.resilience.TokenBucketRateLimiter;
 import com.webhook.engine.security.HmacSigner;
 import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -150,7 +151,12 @@ public class WebhookDeliveryEngine {
         this.dlqCounter = meterRegistry.counter("webhook.delivery.dlq");
         this.rateLimitedCounter = meterRegistry.counter("webhook.delivery.rate_limited");
         this.circuitOpenCounter = meterRegistry.counter("webhook.delivery.circuit_open");
-        this.deliveryTimer = meterRegistry.timer("webhook.delivery.latency");
+        this.deliveryTimer = Timer.builder("webhook.delivery.latency")
+                .publishPercentileHistogram()
+                .register(meterRegistry);
+        Gauge.builder("webhook.delivery.in_flight", this.inFlightSemaphore,
+                sem -> maxInFlightDeliveries - sem.availablePermits())
+                .register(meterRegistry);
     }
 
     public WebhookEvent submit(WebhookEvent event) {
