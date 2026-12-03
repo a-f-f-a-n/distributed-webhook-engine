@@ -61,7 +61,8 @@ public class DeficitRoundRobinScheduler<T> {
             String tenantId = activeTenants.pollFirst();
             Deque<T> tenantQueue = queues.get(tenantId);
             if (tenantQueue == null || tenantQueue.isEmpty()) {
-                deficits.put(tenantId, 0);
+                queues.remove(tenantId);
+                deficits.remove(tenantId);
                 activeSet.remove(tenantId);
                 continue;
             }
@@ -75,7 +76,8 @@ public class DeficitRoundRobinScheduler<T> {
             }
 
             if (tenantQueue.isEmpty()) {
-                deficits.put(tenantId, 0);
+                queues.remove(tenantId);
+                deficits.remove(tenantId);
                 activeSet.remove(tenantId);
             } else {
                 deficits.put(tenantId, deficit);

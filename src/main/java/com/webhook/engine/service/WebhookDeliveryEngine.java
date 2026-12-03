@@ -37,7 +37,7 @@ import java.util.Objects;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 
-public class WebhookDeliveryEngine {
+public class WebhookDeliveryEngine implements AutoCloseable {
 
     private static final Logger log = LoggerFactory.getLogger(WebhookDeliveryEngine.class);
 
@@ -48,7 +48,7 @@ public class WebhookDeliveryEngine {
     private static final Duration IDEMPOTENCY_TTL = Duration.ofHours(24);
     private static final Duration ENDPOINT_CACHE_TTL = Duration.ofSeconds(30);
     private static final int DEFAULT_MAX_IN_FLIGHT = 32;
-    private static final int DEFAULT_MAX_SCHEDULER_BACKLOG = 200;
+    private static final int MAX_ENDPOINT_CACHE_SIZE = 10_000;
 
     private final WebhookRepositoryPort repository;
     private final WebhookQueuePort queue;
@@ -60,6 +60,8 @@ public class WebhookDeliveryEngine {
     private final DeficitRoundRobinScheduler<QueueMessage> scheduler;
     private final IdempotencyStorePort idempotencyStore;
     private final Semaphore inFlightSemaphore;
+    private final java.util.concurrent.ExecutorService deliveryExecutor =
+            java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
     private final OutboxPort outbox;
     private final com.webhook.engine.security.SecretEncryptor secretEncryptor;
     private final int maxAttempts;
@@ -229,13 +231,13 @@ public class WebhookDeliveryEngine {
         if (fairBatch.isEmpty()) {
             return;
         }
-        try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
-            for (QueueMessage msg : fairBatch) {
-                if (!inFlightSemaphore.tryAcquire()) {
-                    // Leave unacknowledged in SQS rather than holding in local scheduler memory
-                    continue;
-                }
-                executor.submit(() -> {
+        for (QueueMessage msg : fairBatch) {
+            if (!inFlightSemaphore.tryAcquire()) {
+                // Leave unacknowledged in SQS rather than holding in local scheduler memory
+                continue;
+            }
+            try {
+                deliveryExecutor.submit(() -> {
                     try {
                         DeliveryResult result = deliver(msg.event());
                         if (result.shouldAcknowledge()) {
@@ -248,8 +250,16 @@ public class WebhookDeliveryEngine {
                         inFlightSemaphore.release();
                     }
                 });
+            } catch (java.util.concurrent.RejectedExecutionException ex) {
+                inFlightSemaphore.release();
             }
         }
+    }
+
+    @jakarta.annotation.PreDestroy
+    @Override
+    public void close() {
+        deliveryExecutor.shutdown();
     }
 
     public DeliveryResult deliver(WebhookEvent incoming) {
@@ -300,7 +310,9 @@ public class WebhookDeliveryEngine {
 
         if (!circuitBreaker.allowRequest(endpoint.id())) {
             circuitOpenCounter.increment();
-            return scheduleRetryOrDeadLetter(claimed, 0, "Circuit breaker OPEN for endpoint " + endpoint.id(), false, null);
+            return scheduleRetryOrDeadLetter(
+                    claimed, 0, "Circuit breaker OPEN for endpoint " + endpoint.id(),
+                    false, null, circuitBreaker.getOpenDuration());
         }
 
         boolean probeCompleted = false;
@@ -309,7 +321,11 @@ public class WebhookDeliveryEngine {
                 rateLimitedCounter.increment();
                 Duration delay = Duration.ofSeconds(1);
                 WebhookEvent rescheduled = claimed.withRetry(claimed.attemptCount(), now.plus(delay), "Rate limit exceeded");
-                transitionWithOutbox(claimed, rescheduled, OutboxPort.Destination.MAIN, (int) delay.toSeconds());
+                if (!transitionWithOutbox(claimed, rescheduled, OutboxPort.Destination.MAIN, (int) delay.toSeconds())) {
+                    log.warn("Stale delivery lease for event {} (version {}); skipping rate-limit reschedule",
+                            claimed.eventId(), claimed.version());
+                    return DeliveryResult.deferred("Delivery lease expired");
+                }
                 return DeliveryResult.retryScheduled(429, "Rate limit exceeded");
             }
 
@@ -373,13 +389,11 @@ public class WebhookDeliveryEngine {
                 }
                 failureCounter.increment();
                 dlqCounter.increment();
-                circuitBreaker.recordSuccess(endpoint.id());
-                probeCompleted = true;
                 log.warn("Permanent HTTP {} for event {}; moved directly to DLQ", response.statusCode(), claimed.eventId());
                 return DeliveryResult.deadLettered(response.statusCode(), error);
             }
 
-            DeliveryResult retryResult = scheduleRetryOrDeadLetter(claimed, response.statusCode(), error, true, attempt);
+            DeliveryResult retryResult = scheduleRetryOrDeadLetter(claimed, response.statusCode(), error, true, attempt, null);
             if (!"Delivery lease expired".equals(retryResult.errorMessage())) {
                 failureCounter.increment();
                 circuitBreaker.recordFailure(endpoint.id());
@@ -405,7 +419,8 @@ public class WebhookDeliveryEngine {
             int statusCode,
             String error,
             boolean incrementAttempt,
-            DeliveryAttempt attempt) {
+            DeliveryAttempt attempt,
+            Duration overrideDelay) {
         int nextAttemptCount = incrementAttempt ? event.attemptCount() + 1 : event.attemptCount();
         if (nextAttemptCount >= maxAttempts) {
             WebhookEvent dead = event.withDeadLetter(nextAttemptCount, error);
@@ -418,10 +433,15 @@ public class WebhookDeliveryEngine {
             return DeliveryResult.deadLettered(statusCode, error);
         }
 
-        Duration delay = backoff.nextDelay(nextAttemptCount - 1 < 0 ? 0 : nextAttemptCount - 1);
+        Duration delay = overrideDelay != null
+                ? overrideDelay
+                : backoff.nextDelay(nextAttemptCount - 1 < 0 ? 0 : nextAttemptCount - 1);
+        int delaySeconds = delay.isZero()
+                ? 0
+                : (int) Math.min(900L, Math.max(1L, (delay.toMillis() + 999L) / 1000L));
         Instant nextAttemptAt = clock.instant().plus(delay);
         WebhookEvent retryEvent = event.withRetry(nextAttemptCount, nextAttemptAt, error);
-        if (!transitionWithOutbox(event, retryEvent, attempt, OutboxPort.Destination.MAIN, (int) delay.toSeconds())) {
+        if (!transitionWithOutbox(event, retryEvent, attempt, OutboxPort.Destination.MAIN, delaySeconds)) {
             log.warn("Stale delivery lease for event {} (version {}); skipping retry transition", event.eventId(), event.version());
             return DeliveryResult.deferred("Delivery lease expired");
         }
@@ -454,20 +474,6 @@ public class WebhookDeliveryEngine {
         return true;
     }
 
-    private void publishToQueueOrOutbox(OutboxPort.Destination destination, int delaySeconds, WebhookEvent event) {
-        if (outbox != null) {
-            outbox.append(destination, delaySeconds, event);
-            return;
-        }
-        if (destination == OutboxPort.Destination.DLQ) {
-            queue.enqueueDeadLetter(event);
-        } else if (delaySeconds > 0) {
-            queue.enqueueDelayed(event, Duration.ofSeconds(delaySeconds));
-        } else {
-            queue.enqueue(event);
-        }
-    }
-
     static String computeFingerprint(String endpointId, String eventType, String payload) {
         try {
             var digest = java.security.MessageDigest.getInstance("SHA-256");
@@ -488,6 +494,12 @@ public class WebhookDeliveryEngine {
         CachedEndpoint cached = endpointCache.get(endpointId);
         if (cached != null && cached.expiresAt().isAfter(now)) {
             return java.util.Optional.of(cached.endpoint());
+        }
+        if (endpointCache.size() >= MAX_ENDPOINT_CACHE_SIZE) {
+            endpointCache.entrySet().removeIf(e -> !e.getValue().expiresAt().isAfter(now));
+            if (endpointCache.size() >= MAX_ENDPOINT_CACHE_SIZE) {
+                endpointCache.clear();
+            }
         }
         java.util.Optional<WebhookEndpoint> loaded = repository.findEndpointById(endpointId);
         loaded.ifPresent(ep -> endpointCache.put(endpointId, new CachedEndpoint(ep, now.plus(ENDPOINT_CACHE_TTL))));

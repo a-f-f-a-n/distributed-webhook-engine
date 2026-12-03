@@ -66,8 +66,15 @@ public class CircuitBreaker {
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
     }
 
+    private static final int MAX_TRACKED_CIRCUITS = 10_000;
+
+    public Duration getOpenDuration() {
+        return openDuration;
+    }
+
     public boolean allowRequest(String key) {
         Objects.requireNonNull(key, "key must not be null");
+        evictIfOversized();
         return circuits.computeIfAbsent(key, k -> new EndpointCircuit(windowSize))
                 .allow(clock.instant(), openDuration);
     }
@@ -105,6 +112,12 @@ public class CircuitBreaker {
         return circuit == null ? 0.0 : circuit.failureRate();
     }
 
+    private void evictIfOversized() {
+        if (circuits.size() >= MAX_TRACKED_CIRCUITS) {
+            circuits.entrySet().removeIf(e -> e.getValue().isIdleClosed());
+        }
+    }
+
     private static final class EndpointCircuit {
         private final SlidingWindowRingBuffer window;
         private State state = State.CLOSED;
@@ -114,6 +127,10 @@ public class CircuitBreaker {
 
         EndpointCircuit(int windowSize) {
             this.window = new SlidingWindowRingBuffer(windowSize);
+        }
+
+        synchronized boolean isIdleClosed() {
+            return state == State.CLOSED && window.failureCount() == 0;
         }
 
         synchronized boolean allow(Instant now, Duration openDuration) {
@@ -147,12 +164,16 @@ public class CircuitBreaker {
                     openedAt = null;
                     window.reset();
                 }
-            } else {
+            } else if (state == State.CLOSED) {
                 window.record(false);
             }
         }
 
         synchronized void onFailure(int minimumCalls, double failureRateThreshold, Instant now) {
+            if (state == State.OPEN) {
+                // Ignore late failures from requests started before circuit opened so recovery isn't pushed out
+                return;
+            }
             if (state == State.HALF_OPEN) {
                 state = State.OPEN;
                 openedAt = now;

@@ -184,8 +184,10 @@ class WebhookDeliveryEngineTest {
         repository.saveEndpoint(tenantBEndpoint);
 
         java.util.List<String> deliveredOrder = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(14);
         WebhookHttpClientPort recordingClient = (url, body, headers) -> {
             deliveredOrder.add(headers.get(WebhookDeliveryEngine.HEADER_EVENT_ID));
+            latch.countDown();
             return new HttpResponse(200, "ok", null);
         };
 
@@ -209,11 +211,18 @@ class WebhookDeliveryEngineTest {
                 Map.of(), 0, DeliveryStatus.PENDING, clock.instant(), null, null
         ));
 
-        // Single pollAndDeliver batch delivers all 14 and interleaves Tenant 2 ahead of Tenant 1's tail
+        // Single non-blocking pollAndDeliver batch dispatches all 14 concurrently
         engine.pollAndDeliver();
+        try {
+            assertTrue(latch.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
         assertEquals(14, deliveredOrder.size());
         assertTrue(deliveredOrder.contains("t2-1"));
         assertTrue(deliveredOrder.contains("t2-2"));
+        engine.close();
     }
 
     @Test
@@ -281,6 +290,9 @@ class WebhookDeliveryEngineTest {
                 return repository.findEndpointById(id);
             }
             @Override public void saveEvent(WebhookEvent ev) { repository.saveEvent(ev); }
+            @Override public java.util.Optional<WebhookEvent> tryClaimForDelivery(WebhookEvent cur, Instant now, Instant leaseUntil) {
+                return repository.tryClaimForDelivery(cur, now, leaseUntil);
+            }
             @Override public boolean transitionEventState(WebhookEvent cur, WebhookEvent nxt) { return repository.transitionEventState(cur, nxt); }
             @Override public java.util.Optional<WebhookEvent> findEventById(String id) { return repository.findEventById(id); }
             @Override public java.util.List<WebhookEvent> findEventsByStatus(DeliveryStatus s) { return repository.findEventsByStatus(s); }
@@ -288,8 +300,12 @@ class WebhookDeliveryEngineTest {
             @Override public java.util.List<com.webhook.engine.domain.DeliveryAttempt> findAttemptsByEventId(String id) { return repository.findAttemptsByEventId(id); }
         };
 
+        java.util.concurrent.CountDownLatch delivered = new java.util.concurrent.CountDownLatch(1);
         WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
-                countingRepo, queue, (url, body, headers) -> new HttpResponse(200, "ok", null),
+                countingRepo, queue, (url, body, headers) -> {
+                    delivered.countDown();
+                    return new HttpResponse(200, "ok", null);
+                },
                 signer, rateLimiter, circuitBreaker, backoff, 3, clock
         );
 
@@ -298,6 +314,12 @@ class WebhookDeliveryEngineTest {
         );
         engine.submit(event);
         engine.pollAndDeliver();
+        try {
+            assertTrue(delivered.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
 
         // submit + pollAndDeliver + deliver should only hit repository.findEndpointById once!
         assertEquals(1, lookups.get());
@@ -307,8 +329,10 @@ class WebhookDeliveryEngineTest {
         WebhookEvent event2 = new WebhookEvent(
                 "evt-cache-2", "ep-1", "ping", "{}", Map.of(), 0, DeliveryStatus.PENDING, clock.instant(), null, null
         );
+        repository.saveEvent(event2);
         engine.deliver(event2);
         assertEquals(2, lookups.get());
+        engine.close();
     }
 
     @Test
@@ -333,7 +357,9 @@ class WebhookDeliveryEngineTest {
     @Test
     void leavesMessageUnacknowledgedOnUnexpectedErrorForVisibilityRecovery() {
         InMemoryWebhookQueueAdapter leaseQueue = new InMemoryWebhookQueueAdapter(clock, Duration.ofSeconds(30));
+        java.util.concurrent.CountDownLatch attempted = new java.util.concurrent.CountDownLatch(1);
         WebhookHttpClientPort crashingClient = (url, body, headers) -> {
+            attempted.countDown();
             throw new RuntimeException("simulated worker crash");
         };
         WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
@@ -346,6 +372,12 @@ class WebhookDeliveryEngineTest {
         );
         engine.submit(event);
         engine.pollAndDeliver();
+        try {
+            assertTrue(attempted.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
 
         // Message was NOT acknowledged because delivery threw -> still in-flight
         assertEquals(1, leaseQueue.inFlightCount());
@@ -353,6 +385,7 @@ class WebhookDeliveryEngineTest {
         // After visibility timeout expires, message is recoverable again
         clock.advance(Duration.ofSeconds(31));
         assertEquals(1, leaseQueue.poll(10).size());
+        engine.close();
     }
 
     @Test

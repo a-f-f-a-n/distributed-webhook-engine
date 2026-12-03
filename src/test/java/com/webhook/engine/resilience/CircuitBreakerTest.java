@@ -108,4 +108,22 @@ class CircuitBreakerTest {
         cb.releaseProbe("ep-4");
         assertTrue(cb.allowRequest("ep-4"));
     }
+
+    @Test
+    void lateFailureWhileAlreadyOpenDoesNotExtendOpenDuration() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-02T12:00:00Z"));
+        CircuitBreaker cb = new CircuitBreaker(1, Duration.ofSeconds(10), 1, clock);
+
+        cb.recordFailure("ep-5");
+        assertEquals(State.OPEN, cb.getState("ep-5"));
+
+        // Late failure from previously in-flight call at T+9s must not reset openedAt
+        clock.advance(Duration.ofSeconds(9));
+        cb.recordFailure("ep-5");
+
+        // At T+10s, circuit must still transition to HALF_OPEN
+        clock.advance(Duration.ofSeconds(1));
+        assertTrue(cb.allowRequest("ep-5"));
+        assertEquals(State.HALF_OPEN, cb.getState("ep-5"));
+    }
 }

@@ -10,6 +10,9 @@ import java.util.concurrent.ConcurrentMap;
  */
 public class TokenBucketRateLimiter {
 
+    private static final int MAX_TRACKED_BUCKETS = 10_000;
+    private static final long IDLE_EVICT_MS = 300_000L;
+
     private final Clock clock;
     private final ConcurrentMap<String, Bucket> buckets = new ConcurrentHashMap<>();
 
@@ -29,8 +32,12 @@ public class TokenBucketRateLimiter {
         if (refillPerSecond <= 0.0) {
             throw new IllegalArgumentException("refillPerSecond must be > 0");
         }
-        Bucket bucket = buckets.computeIfAbsent(key, k -> new Bucket(capacity, clock.millis()));
-        return bucket.tryConsume(capacity, refillPerSecond, clock.millis());
+        long nowMillis = clock.millis();
+        if (buckets.size() >= MAX_TRACKED_BUCKETS) {
+            buckets.entrySet().removeIf(e -> e.getValue().isIdleSince(nowMillis - IDLE_EVICT_MS));
+        }
+        Bucket bucket = buckets.computeIfAbsent(key, k -> new Bucket(capacity, nowMillis));
+        return bucket.tryConsume(capacity, refillPerSecond, nowMillis);
     }
 
     public double availableTokens(String key, int capacity, double refillPerSecond) {
@@ -48,6 +55,10 @@ public class TokenBucketRateLimiter {
         Bucket(double initialTokens, long nowMillis) {
             this.tokens = initialTokens;
             this.lastRefillMillis = nowMillis;
+        }
+
+        synchronized boolean isIdleSince(long cutoffMillis) {
+            return lastRefillMillis < cutoffMillis;
         }
 
         synchronized boolean tryConsume(int capacity, double refillPerSecond, long nowMillis) {
