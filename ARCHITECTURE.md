@@ -34,7 +34,8 @@ POST /api/v1/webhooks/dispatch (X-Api-Key, Idempotency-Key)
 │  2. CircuitBreaker (RingBuffer) ─► Sliding-window failure-rate protection   │
 │  3. TokenBucketRateLimiter     ──► Per-endpoint RPS & burst protection      │
 │  4. SecretEncryptor + HmacSigner ► Decrypt AES-256-GCM secret, sign payload │
-│  5. JavaHttpWebhookClient      ──► SSRF check, Redirect.NEVER, 16KB cap     │
+│  5. JavaHttpWebhookClient      ──► Apache HttpClient 5 connect-time DNS     │
+│                                    pinning, no redirects, 16KB abort cap    │
 │  6. ExponentialBackoffJitter   ──► Retryable (5xx/429/408) vs Permanent 4xx │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -46,27 +47,28 @@ POST /api/v1/webhooks/dispatch (X-Api-Key, Idempotency-Key)
 - **At-Least-Once Delivery (Not Exactly-Once HTTP)**:
   - Queue messages are **never** deleted on `poll()`. `SqsWebhookQueueAdapter` uses `VisibilityTimeout` (30s) and only calls `acknowledge()` after `deliver()` durably records `DELIVERED`, `RETRY_SCHEDULED`, or `DEAD_LETTER`.
   - If a worker crashes *after* receiving a 2xx HTTP response from the customer server but *before* persisting `DELIVERED`, SQS redelivers the message after visibility expiry. Receivers must deduplicate using `X-Webhook-Event-Id`.
-- **No Terminal-State Regression**:
-  - `WebhookRepositoryPort.transitionEventState(expected, next)` uses optimistic locking (`version = ? AND status NOT IN ('DELIVERED', 'DEAD_LETTER')`) in both PostgreSQL and DynamoDB so stale or duplicate messages cannot overwrite terminal states.
+- **Delivery Lease Fencing & No Terminal-State Regression**:
+  - `WebhookRepositoryPort.tryClaimForDelivery` acquires a time-bounded delivery lease (derived from configured HTTP timeouts, `>= 30s`) while monotonically incrementing `version`. Subsequent state transitions (`transitionWithAttempt` / `transitionAndOutbox`) atomically commit event state, `DeliveryAttempt` audit rows, and outbox rows in a single PostgreSQL transaction, rejecting expired workers with stale fencing versions.
+  - `OutboxPublisher` fences outbox claims with a per-claim `lease_token` (`V4__outbox_lease_token.sql`) so stale publishers cannot overwrite a reclaimed row.
 - **Retry Classification**:
-  - **Retryable**: Network errors (`statusCode == 0`), `408`, `429`, and `5xx`.
+  - **Retryable**: Network errors (`statusCode == 0`), `408`, `429`, and `5xx`. Sub-second non-zero backoff delays round up to `>= 1s` for SQS delivery; `OPEN` circuits reschedule using the circuit's `openDuration`.
   - **Permanent**: Other `4xx` (`400`, `401`, `403`, `404`, `422`) bypass retries and transition directly to `DEAD_LETTER`.
 
 ---
 
 ## 3. Security Controls & Limitations
 
-- **Authentication & Tenant Isolation**: `ApiKeyAuthFilter` authenticates `X-Api-Key`, derives `tenantId` server-side (ignoring client-supplied `tenantId`), and enforces ownership across all read, dispatch, attempt-history, and DLQ replay endpoints (`401` / `403`).
-- **Secret Protection**: Signing secrets are encrypted at rest with **AES-256-GCM** (`SecretEncryptor`) and omitted from API responses (`EndpointResponse`).
-- **SSRF Defense**: `UrlValidator` enforces `http`/`https`, blocks loopback, private (`10/8`, `172.16/12`, `192.168/16`, `fc00::/7`), link-local, and cloud metadata (`169.254.169.254`) IPs both at registration and pre-flight before HTTP `POST`, with `HttpClient.Redirect.NEVER`.
-  - *Limitation*: `webhook.security.allow-private-targets=true` is enabled only in `application-docker.yml` for local testing. In production, pair `UrlValidator` with network-level egress firewall rules to close TOCTOU DNS-rebinding windows.
+- **Authentication & Tenant Isolation**: `ApiKeyAuthFilter` authenticates `X-Api-Key` using constant-time comparison (`MessageDigest.isEqual`), derives `tenantId` server-side (ignoring client-supplied `tenantId`), and enforces ownership across all endpoint, dispatch, attempt-history, DLQ replay, and outbox endpoints (`401` / `403` / `404`). Internal Actuator/Prometheus endpoints are isolated on dedicated management port `8081`.
+- **Secret Protection**: Signing secrets are encrypted at rest with **AES-256-GCM** (`SecretEncryptor`) and omitted from API responses (`EndpointResponse`). The `prod` profile fails fast on startup if default encryption or API keys are unchanged.
+- **SSRF Defense**: `UrlValidator` enforces `http`/`https`, rejects `userInfo` credentials, and blocks loopback, private, link-local, cloud metadata (`169.254.169.254`), reserved/TEST-NET IPv4, and IPv6 transition ranges (IPv4-mapped, NAT64, 6to4, Teredo). `JavaHttpWebhookClientAdapter` enforces IP validation at connect time via an Apache HttpClient 5 `DnsResolver` (closing TOCTOU DNS-rebinding windows for both HTTP and HTTPS), disables redirects, and aborts connections exceeding the 16 KiB response cap.
+  - *Note*: `webhook.security.allow-private-targets=true` is enabled only in `application-docker.yml` for local testing.
 
 ---
 
 ## 4. Architecture Decision Records (ADRs)
 
 ### ADR-1: Transactional Outbox (`FOR UPDATE SKIP LOCKED`) over Direct Dual-Write
-- **Decision**: Persist events and outbox records together in PostgreSQL (`V1__init.sql`), then publish asynchronously via `OutboxPublisher` using `FOR UPDATE SKIP LOCKED` leases.
+- **Decision**: Persist events, delivery attempts, and outbox records atomically in PostgreSQL (`V1`–`V5` Flyway migrations), publish asynchronously via `OutboxPublisher` using `FOR UPDATE SKIP LOCKED` + `lease_token` fencing, and prune old `SENT` outbox and expired idempotency rows on a schedule.
 - **Why**: Direct dual-write (save DB -> enqueue SQS) can strand events if SQS is unreachable or the process crashes between writes.
 - **Trade-Off**: Adds ~100ms polling latency on ingestion, which is acceptable for async webhook delivery.
 
@@ -74,6 +76,6 @@ POST /api/v1/webhooks/dispatch (X-Api-Key, Idempotency-Key)
 - **Decision**: Return `QueueMessage(receiptHandle, event)` from `poll()` and delete from SQS only after `deliver()` completes.
 - **Why**: Deleting immediately on `poll()` loses in-flight events if a worker crashes or is killed.
 
-### ADR-3: Bounded Virtual-Thread Concurrency + Process-Local Resilience State
-- **Decision**: Execute delivery batches concurrently on Java 21 virtual threads bounded by a `Semaphore(32)` and scheduler backlog cap (`200`).
+### ADR-3: Non-Blocking Virtual-Thread Concurrency + Process-Local Resilience State
+- **Decision**: Dispatch delivery batches non-blockingly onto a managed Java 21 virtual-thread executor bounded by `Semaphore(32)`, with a multi-threaded Spring scheduling pool (`pool.size=4`) separating SQS polling, outbox publishing, and retention cleanup.
 - **Limitation**: `DeficitRoundRobinScheduler`, `TokenBucketRateLimiter`, and `CircuitBreaker` hold state in **process-local** memory. In a multi-instance deployment, limits and fairness apply per worker instance unless fronted by consistent-hashed routing or Redis-backed coordination.
