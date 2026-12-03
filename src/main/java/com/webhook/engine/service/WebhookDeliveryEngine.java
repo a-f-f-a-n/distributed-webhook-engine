@@ -168,8 +168,13 @@ public class WebhookDeliveryEngine {
             scheduler.enqueue(tenantKey, event);
         }
         List<WebhookEvent> fairBatch = scheduler.pollBatch(10);
-        for (WebhookEvent event : fairBatch) {
-            deliver(event);
+        if (fairBatch.isEmpty()) {
+            return;
+        }
+        try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            for (WebhookEvent event : fairBatch) {
+                executor.submit(() -> deliver(event));
+            }
         }
     }
 

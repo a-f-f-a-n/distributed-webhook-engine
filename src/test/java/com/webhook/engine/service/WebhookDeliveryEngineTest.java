@@ -182,7 +182,7 @@ class WebhookDeliveryEngineTest {
         );
         repository.saveEndpoint(tenantBEndpoint);
 
-        java.util.List<String> deliveredOrder = new java.util.ArrayList<>();
+        java.util.List<String> deliveredOrder = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
         WebhookHttpClientPort recordingClient = (url, body, headers) -> {
             deliveredOrder.add(headers.get(WebhookDeliveryEngine.HEADER_EVENT_ID));
             return new HttpResponse(200, "ok", null);
