@@ -1,0 +1,103 @@
+import http from 'k6/http';
+import { check, sleep } from 'k6';
+import { Counter } from 'k6/metrics';
+
+const acceptedEvents = new Counter('webhook_events_accepted');
+const BASE_URL = __ENV.BASE_URL || 'http://localhost:8080';
+const TARGET_URL = __ENV.TARGET_URL || 'https://httpbin.org/post';
+
+export const options = {
+  scenarios: {
+    steady_tenant: {
+      executor: 'constant-arrival-rate',
+      rate: 25,
+      timeUnit: '1s',
+      duration: '30s',
+      preAllocatedVUs: 10,
+      maxVUs: 50,
+      exec: 'dispatchSteady',
+    },
+    noisy_neighbor_burst: {
+      executor: 'ramping-arrival-rate',
+      startRate: 10,
+      timeUnit: '1s',
+      preAllocatedVUs: 20,
+      maxVUs: 100,
+      stages: [
+        { target: 150, duration: '10s' },
+        { target: 150, duration: '10s' },
+        { target: 10, duration: '10s' },
+      ],
+      exec: 'dispatchBurst',
+    },
+  },
+  thresholds: {
+    http_req_duration: ['p(95)<200', 'p(99)<500'],
+    http_req_failed: ['rate<0.01'],
+  },
+};
+
+export function setup() {
+  const steadyRes = http.post(
+    `${BASE_URL}/api/v1/endpoints`,
+    JSON.stringify({
+      tenantId: 'tenant-steady',
+      targetUrl: TARGET_URL,
+      signingSecret: 'whsec_steady_loadtest',
+      maxRequestsPerSecond: 50,
+      burstCapacity: 100,
+    }),
+    { headers: { 'Content-Type': 'application/json' } }
+  );
+
+  const burstRes = http.post(
+    `${BASE_URL}/api/v1/endpoints`,
+    JSON.stringify({
+      tenantId: 'tenant-noisy',
+      targetUrl: TARGET_URL,
+      signingSecret: 'whsec_noisy_loadtest',
+      maxRequestsPerSecond: 20,
+      burstCapacity: 40,
+    }),
+    { headers: { 'Content-Type': 'application/json' } }
+  );
+
+  return {
+    steadyEndpointId: steadyRes.json('id'),
+    burstEndpointId: burstRes.json('id'),
+  };
+}
+
+function sendEvent(endpointId, eventType) {
+  const idemKey = `${endpointId}-${__VU}-${__ITER}-${Date.now()}`;
+  const res = http.post(
+    `${BASE_URL}/api/v1/webhooks/dispatch`,
+    JSON.stringify({
+      endpointId,
+      eventType,
+      payload: JSON.stringify({ ts: Date.now(), vu: __VU, iter: __ITER }),
+    }),
+    {
+      headers: {
+        'Content-Type': 'application/json',
+        'Idempotency-Key': idemKey,
+      },
+    }
+  );
+
+  const ok = check(res, {
+    'status is 202': (r) => r.status === 202,
+  });
+  if (ok) {
+    acceptedEvents.add(1);
+  }
+}
+
+export function dispatchSteady(data) {
+  sendEvent(data.steadyEndpointId, 'invoice.paid');
+  sleep(0.01);
+}
+
+export function dispatchBurst(data) {
+  sendEvent(data.burstEndpointId, 'event.burst');
+}
