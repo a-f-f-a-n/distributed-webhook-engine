@@ -25,6 +25,6 @@ awslocal dynamodb create-table \
 
 awslocal dynamodb create-table \
   --table-name webhook_delivery_attempts \
-  --attribute-definitions AttributeName=eventId,AttributeType=S AttributeName=attemptNumber,AttributeType=N \
-  --key-schema AttributeName=eventId,KeyType=HASH AttributeName=attemptNumber,KeyType=RANGE \
+  --attribute-definitions AttributeName=eventId,AttributeType=S AttributeName=attemptKey,AttributeType=S \
+  --key-schema AttributeName=eventId,KeyType=HASH AttributeName=attemptKey,KeyType=RANGE \
   --billing-mode PAY_PER_REQUEST

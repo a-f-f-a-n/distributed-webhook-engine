@@ -79,6 +79,17 @@ class LocalStackRecoveryIntegrationTest {
                 .provisionedThroughput(ProvisionedThroughput.builder().readCapacityUnits(5L).writeCapacityUnits(5L).build())
                 .build());
 
+        dynamoDbClient.createTable(CreateTableRequest.builder()
+                .tableName("test_attempts")
+                .keySchema(
+                        KeySchemaElement.builder().attributeName("eventId").keyType(KeyType.HASH).build(),
+                        KeySchemaElement.builder().attributeName("attemptKey").keyType(KeyType.RANGE).build())
+                .attributeDefinitions(
+                        AttributeDefinition.builder().attributeName("eventId").attributeType(ScalarAttributeType.S).build(),
+                        AttributeDefinition.builder().attributeName("attemptKey").attributeType(ScalarAttributeType.S).build())
+                .provisionedThroughput(ProvisionedThroughput.builder().readCapacityUnits(5L).writeCapacityUnits(5L).build())
+                .build());
+
         objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
     }
 
@@ -119,7 +130,7 @@ class LocalStackRecoveryIntegrationTest {
     }
 
     @Test
-    void enforcesDynamoDbLeaseFencingAndOptimisticTransitions() {
+    void enforcesDynamoDbLeaseFencingReplayGenerationAndAttemptHistory() {
         DynamoDbWebhookRepositoryAdapter repo = new DynamoDbWebhookRepositoryAdapter(
                 dynamoDbClient, objectMapper, "test_endpoints", "test_webhook_events", "test_attempts");
         MutableClock clock = new MutableClock(Instant.parse("2026-12-03T12:00:00Z"));
@@ -137,9 +148,26 @@ class LocalStackRecoveryIntegrationTest {
         // Concurrent worker cannot claim while lease is active
         assertTrue(repo.tryClaimForDelivery(v0, clock.instant(), clock.instant().plusSeconds(30)).isEmpty());
 
-        // Stale v0 cannot transition state; fenced claimed (v1) succeeds
+        // Stale v0 cannot transition state; fenced claimed (v1) transitions to DEAD_LETTER
         assertFalse(repo.transitionEventState(v0, v0.withDelivered()));
-        assertTrue(repo.transitionEventState(claimed.get(), claimed.get().withDelivered()));
-        assertEquals(DeliveryStatus.DELIVERED, repo.findEventById("ls-ddb-1").orElseThrow().status());
+        WebhookEvent dead = claimed.get().withDeadLetter(1, "HTTP 500");
+        assertTrue(repo.transitionEventState(claimed.get(), dead));
+        repo.recordAttempt(new com.webhook.engine.domain.DeliveryAttempt(
+                "ls-ddb-1", 0, 1, 500, false, "HTTP 500", Duration.ofMillis(10), clock.instant()));
+
+        // Replay after 25 hours persists fresh generationStartedAt and preserves both generation attempts
+        Instant replayAt = clock.instant().plus(Duration.ofHours(25));
+        WebhookEvent replayed = dead.withReplay(replayAt);
+        assertTrue(repo.transitionEventState(dead, replayed));
+        WebhookEvent loaded = repo.findEventById("ls-ddb-1").orElseThrow();
+        assertEquals(replayAt, loaded.generationStartedAt());
+        assertEquals(1, loaded.replayGeneration());
+
+        repo.recordAttempt(new com.webhook.engine.domain.DeliveryAttempt(
+                "ls-ddb-1", 1, 1, 200, true, null, Duration.ofMillis(8), replayAt));
+        var attempts = repo.findAttemptsByEventId("ls-ddb-1");
+        assertEquals(2, attempts.size());
+        assertEquals(0, attempts.get(0).replayGeneration());
+        assertEquals(1, attempts.get(1).replayGeneration());
     }
 }

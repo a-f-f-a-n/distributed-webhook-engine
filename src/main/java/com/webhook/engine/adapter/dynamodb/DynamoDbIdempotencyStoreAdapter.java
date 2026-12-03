@@ -60,6 +60,7 @@ public class DynamoDbIdempotencyStoreAdapter implements IdempotencyStorePort {
             var existing = dynamoDbClient.getItem(GetItemRequest.builder()
                     .tableName(tableName)
                     .key(Map.of("pk", AttributeValue.fromS(pk)))
+                    .consistentRead(true)
                     .build());
             if (existing != null && existing.hasItem() && existing.item().containsKey("fingerprint")) {
                 String existingFp = existing.item().get("fingerprint").s();

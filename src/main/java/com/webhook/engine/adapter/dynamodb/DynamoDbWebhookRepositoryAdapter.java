@@ -98,6 +98,7 @@ public class DynamoDbWebhookRepositoryAdapter implements WebhookRepositoryPort {
         item.put("version", AttributeValue.fromN(Long.toString(event.version())));
         item.put("status", AttributeValue.fromS(event.status().name()));
         item.put("createdAt", AttributeValue.fromS(event.createdAt().toString()));
+        item.put("generationStartedAt", AttributeValue.fromS(event.generationStartedAt().toString()));
         if (event.nextAttemptAt() != null) {
             item.put("nextAttemptAt", AttributeValue.fromS(event.nextAttemptAt().toString()));
         }
@@ -124,6 +125,7 @@ public class DynamoDbWebhookRepositoryAdapter implements WebhookRepositoryPort {
         item.put("version", AttributeValue.fromN(Long.toString(next.version())));
         item.put("status", AttributeValue.fromS(next.status().name()));
         item.put("createdAt", AttributeValue.fromS(next.createdAt().toString()));
+        item.put("generationStartedAt", AttributeValue.fromS(next.generationStartedAt().toString()));
         if (next.nextAttemptAt() != null) {
             item.put("nextAttemptAt", AttributeValue.fromS(next.nextAttemptAt().toString()));
         }
@@ -168,20 +170,28 @@ public class DynamoDbWebhookRepositoryAdapter implements WebhookRepositoryPort {
         if (!response.hasItem() || response.item().isEmpty()) {
             return Optional.empty();
         }
-        Map<String, AttributeValue> item = response.item();
         return Optional.of(mapEvent(response.item()));
     }
 
     @Override
     public List<WebhookEvent> findEventsByStatus(DeliveryStatus status) {
-        QueryResponse response = dynamoDbClient.query(QueryRequest.builder()
-                .tableName(eventsTable)
-                .indexName("status-index")
-                .keyConditionExpression("#st = :status")
-                .expressionAttributeNames(Map.of("#st", "status"))
-                .expressionAttributeValues(Map.of(":status", AttributeValue.fromS(status.name())))
-                .build());
-        return response.items().stream().map(this::mapEvent).toList();
+        List<WebhookEvent> results = new java.util.ArrayList<>();
+        Map<String, AttributeValue> lastKey = null;
+        do {
+            QueryRequest.Builder req = QueryRequest.builder()
+                    .tableName(eventsTable)
+                    .indexName("status-index")
+                    .keyConditionExpression("#st = :status")
+                    .expressionAttributeNames(Map.of("#st", "status"))
+                    .expressionAttributeValues(Map.of(":status", AttributeValue.fromS(status.name())));
+            if (lastKey != null && !lastKey.isEmpty()) {
+                req.exclusiveStartKey(lastKey);
+            }
+            QueryResponse response = dynamoDbClient.query(req.build());
+            response.items().stream().map(this::mapEvent).forEach(results::add);
+            lastKey = response.hasLastEvaluatedKey() ? response.lastEvaluatedKey() : null;
+        } while (lastKey != null && !lastKey.isEmpty());
+        return results;
     }
 
     @Override
@@ -244,6 +254,9 @@ public class DynamoDbWebhookRepositoryAdapter implements WebhookRepositoryPort {
     public void recordAttempt(DeliveryAttempt attempt) {
         Map<String, AttributeValue> item = new HashMap<>();
         item.put("eventId", AttributeValue.fromS(attempt.eventId()));
+        item.put("attemptKey", AttributeValue.fromS(
+                String.format("%06d#%06d", attempt.replayGeneration(), attempt.attemptNumber())));
+        item.put("replayGeneration", AttributeValue.fromN(Integer.toString(attempt.replayGeneration())));
         item.put("attemptNumber", AttributeValue.fromN(Integer.toString(attempt.attemptNumber())));
         item.put("httpStatusCode", AttributeValue.fromN(Integer.toString(attempt.httpStatusCode())));
         item.put("success", AttributeValue.fromBool(attempt.success()));
@@ -261,23 +274,32 @@ public class DynamoDbWebhookRepositoryAdapter implements WebhookRepositoryPort {
 
     @Override
     public List<DeliveryAttempt> findAttemptsByEventId(String eventId) {
-        QueryResponse response = dynamoDbClient.query(QueryRequest.builder()
-                .tableName(attemptsTable)
-                .keyConditionExpression("eventId = :eid")
-                .expressionAttributeValues(Map.of(":eid", AttributeValue.fromS(eventId)))
-                .build());
-
-        return response.items().stream()
-                .map(item -> new DeliveryAttempt(
-                        item.get("eventId").s(),
-                        Integer.parseInt(item.get("attemptNumber").n()),
-                        Integer.parseInt(item.get("httpStatusCode").n()),
-                        Boolean.TRUE.equals(item.get("success").bool()),
-                        item.containsKey("errorMessage") ? item.get("errorMessage").s() : null,
-                        Duration.ofMillis(Long.parseLong(item.get("latencyMs").n())),
-                        Instant.parse(item.get("attemptedAt").s())
-                ))
-                .toList();
+        List<DeliveryAttempt> attempts = new java.util.ArrayList<>();
+        Map<String, AttributeValue> lastKey = null;
+        do {
+            QueryRequest.Builder req = QueryRequest.builder()
+                    .tableName(attemptsTable)
+                    .keyConditionExpression("eventId = :eid")
+                    .expressionAttributeValues(Map.of(":eid", AttributeValue.fromS(eventId)));
+            if (lastKey != null && !lastKey.isEmpty()) {
+                req.exclusiveStartKey(lastKey);
+            }
+            QueryResponse response = dynamoDbClient.query(req.build());
+            response.items().stream()
+                    .map(item -> new DeliveryAttempt(
+                            item.get("eventId").s(),
+                            item.containsKey("replayGeneration") ? Integer.parseInt(item.get("replayGeneration").n()) : 0,
+                            Integer.parseInt(item.get("attemptNumber").n()),
+                            Integer.parseInt(item.get("httpStatusCode").n()),
+                            Boolean.TRUE.equals(item.get("success").bool()),
+                            item.containsKey("errorMessage") ? item.get("errorMessage").s() : null,
+                            Duration.ofMillis(Long.parseLong(item.get("latencyMs").n())),
+                            Instant.parse(item.get("attemptedAt").s())
+                    ))
+                    .forEach(attempts::add);
+            lastKey = response.hasLastEvaluatedKey() ? response.lastEvaluatedKey() : null;
+        } while (lastKey != null && !lastKey.isEmpty());
+        return attempts;
     }
 
     private String serializeHeaders(Map<String, String> headers) {
