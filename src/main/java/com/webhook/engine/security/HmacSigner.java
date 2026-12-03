@@ -19,6 +19,13 @@ public class HmacSigner {
 
     private static final String HMAC_SHA256 = "HmacSHA256";
     private static final HexFormat HEX = HexFormat.of();
+    private static final ThreadLocal<Mac> MAC_THREAD_LOCAL = ThreadLocal.withInitial(() -> {
+        try {
+            return Mac.getInstance(HMAC_SHA256);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("HmacSHA256 algorithm unavailable", e);
+        }
+    });
 
     public String sign(String secret, Instant timestamp, String payload) {
         Objects.requireNonNull(secret, "secret must not be null");
@@ -70,12 +77,12 @@ public class HmacSigner {
 
     private String computeHmacHex(String secret, String data) {
         try {
-            Mac mac = Mac.getInstance(HMAC_SHA256);
+            Mac mac = MAC_THREAD_LOCAL.get();
             SecretKeySpec keySpec = new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), HMAC_SHA256);
             mac.init(keySpec);
             byte[] raw = mac.doFinal(data.getBytes(StandardCharsets.UTF_8));
             return HEX.formatHex(raw);
-        } catch (NoSuchAlgorithmException | InvalidKeyException e) {
+        } catch (InvalidKeyException e) {
             throw new IllegalStateException("Failed to compute HMAC-SHA256", e);
         }
     }
