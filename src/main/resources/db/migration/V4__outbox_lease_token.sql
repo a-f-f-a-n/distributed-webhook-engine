@@ -1,0 +1,1 @@
+ALTER TABLE webhook_outbox ADD COLUMN IF NOT EXISTS lease_token VARCHAR(64);

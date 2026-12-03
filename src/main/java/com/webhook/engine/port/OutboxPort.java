@@ -19,8 +19,18 @@ public interface OutboxPort {
             Destination destination,
             int delaySeconds,
             WebhookEvent event,
-            int attempts
+            int attempts,
+            String leaseToken
     ) {
+        public OutboxEntry(
+                long id,
+                String eventId,
+                Destination destination,
+                int delaySeconds,
+                WebhookEvent event,
+                int attempts) {
+            this(id, eventId, destination, delaySeconds, event, attempts, null);
+        }
     }
 
     void append(Destination destination, int delaySeconds, WebhookEvent event);
@@ -29,9 +39,24 @@ public interface OutboxPort {
 
     void markSent(long outboxId);
 
+    default boolean markSent(long outboxId, String leaseToken) {
+        markSent(outboxId);
+        return true;
+    }
+
     void markFailed(long outboxId, Instant nextAvailableAt);
 
+    default boolean markFailed(long outboxId, String leaseToken, Instant nextAvailableAt) {
+        markFailed(outboxId, nextAvailableAt);
+        return true;
+    }
+
     default void markDead(long outboxId) {
+    }
+
+    default boolean markDead(long outboxId, String leaseToken) {
+        markDead(outboxId);
+        return true;
     }
 
     default int replayFailedOutbox() {

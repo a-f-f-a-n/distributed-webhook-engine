@@ -58,18 +58,21 @@ public class OutboxPublisher {
                 } else {
                     queue.enqueue(entry.event());
                 }
-                outbox.markSent(entry.id());
-                published++;
+                if (outbox.markSent(entry.id(), entry.leaseToken())) {
+                    published++;
+                }
             } catch (RuntimeException ex) {
                 if (entry.attempts() + 1 >= MAX_OUTBOX_ATTEMPTS) {
-                    outbox.markDead(entry.id());
-                    log.error("Outbox entry {} (eventId={}) exceeded {} attempts; marked FAILED",
-                            entry.id(), entry.eventId(), MAX_OUTBOX_ATTEMPTS, ex);
+                    if (outbox.markDead(entry.id(), entry.leaseToken())) {
+                        log.error("Outbox entry {} (eventId={}) exceeded {} attempts; marked FAILED",
+                                entry.id(), entry.eventId(), MAX_OUTBOX_ATTEMPTS, ex);
+                    }
                 } else {
                     long backoffSeconds = Math.min(60, 1L << Math.min(entry.attempts(), 6));
-                    outbox.markFailed(entry.id(), clock.instant().plusSeconds(backoffSeconds));
-                    log.warn("Failed to publish outbox entry {} (eventId={}); rescheduled in {}s",
-                            entry.id(), entry.eventId(), backoffSeconds, ex);
+                    if (outbox.markFailed(entry.id(), entry.leaseToken(), clock.instant().plusSeconds(backoffSeconds))) {
+                        log.warn("Failed to publish outbox entry {} (eventId={}); rescheduled in {}s",
+                                entry.id(), entry.eventId(), backoffSeconds, ex);
+                    }
                 }
             }
         }

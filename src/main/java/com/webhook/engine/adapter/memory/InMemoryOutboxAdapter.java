@@ -27,6 +27,7 @@ public class InMemoryOutboxAdapter implements OutboxPort {
         int attempts = 0;
         Instant availableAt;
         Instant lockedUntil;
+        String leaseToken;
 
         RecordEntry(long id, Destination destination, int delaySeconds, WebhookEvent event, Instant availableAt) {
             this.id = id;
@@ -76,7 +77,8 @@ public class InMemoryOutboxAdapter implements OutboxPort {
         Instant leaseExpiry = now.plus(leaseDuration);
         for (RecordEntry e : ready) {
             e.lockedUntil = leaseExpiry;
-            claimed.add(new OutboxEntry(e.id, e.event.eventId(), e.destination, e.delaySeconds, e.event, e.attempts));
+            e.leaseToken = java.util.UUID.randomUUID().toString();
+            claimed.add(new OutboxEntry(e.id, e.event.eventId(), e.destination, e.delaySeconds, e.event, e.attempts, e.leaseToken));
         }
         return claimed;
     }
@@ -87,7 +89,20 @@ public class InMemoryOutboxAdapter implements OutboxPort {
         if (e != null) {
             e.sent = true;
             e.lockedUntil = null;
+            e.leaseToken = null;
         }
+    }
+
+    @Override
+    public synchronized boolean markSent(long outboxId, String leaseToken) {
+        RecordEntry e = store.get(outboxId);
+        if (e == null || !Objects.equals(e.leaseToken, leaseToken)) {
+            return false;
+        }
+        e.sent = true;
+        e.lockedUntil = null;
+        e.leaseToken = null;
+        return true;
     }
 
     @Override
@@ -97,7 +112,21 @@ public class InMemoryOutboxAdapter implements OutboxPort {
             e.attempts++;
             e.availableAt = nextAvailableAt;
             e.lockedUntil = null;
+            e.leaseToken = null;
         }
+    }
+
+    @Override
+    public synchronized boolean markFailed(long outboxId, String leaseToken, Instant nextAvailableAt) {
+        RecordEntry e = store.get(outboxId);
+        if (e == null || !Objects.equals(e.leaseToken, leaseToken)) {
+            return false;
+        }
+        e.attempts++;
+        e.availableAt = nextAvailableAt;
+        e.lockedUntil = null;
+        e.leaseToken = null;
+        return true;
     }
 
     @Override
@@ -107,7 +136,21 @@ public class InMemoryOutboxAdapter implements OutboxPort {
             e.sent = true;
             e.dead = true;
             e.lockedUntil = null;
+            e.leaseToken = null;
         }
+    }
+
+    @Override
+    public synchronized boolean markDead(long outboxId, String leaseToken) {
+        RecordEntry e = store.get(outboxId);
+        if (e == null || !Objects.equals(e.leaseToken, leaseToken)) {
+            return false;
+        }
+        e.sent = true;
+        e.dead = true;
+        e.lockedUntil = null;
+        e.leaseToken = null;
+        return true;
     }
 
     @Override

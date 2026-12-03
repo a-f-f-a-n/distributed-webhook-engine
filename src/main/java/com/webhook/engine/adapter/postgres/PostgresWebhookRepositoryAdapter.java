@@ -313,6 +313,7 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
         Instant now = clock.instant();
         Timestamp nowTs = Timestamp.from(now);
         Timestamp leaseTs = Timestamp.from(now.plus(leaseDuration));
+        String leaseToken = java.util.UUID.randomUUID().toString();
 
         return jdbc.query("""
                 WITH claimed AS (
@@ -326,10 +327,10 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
                     FOR UPDATE SKIP LOCKED
                 )
                 UPDATE webhook_outbox o
-                SET locked_until = ?
+                SET locked_until = ?, lease_token = ?
                 FROM claimed
                 WHERE o.id = claimed.id
-                RETURNING o.id, o.event_id, o.destination, o.delay_seconds, o.payload_json, o.attempts
+                RETURNING o.id, o.event_id, o.destination, o.delay_seconds, o.payload_json, o.attempts, o.lease_token
                 """,
                 (rs, rowNum) -> new OutboxEntry(
                         rs.getLong("id"),
@@ -337,29 +338,59 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
                         Destination.valueOf(rs.getString("destination")),
                         rs.getInt("delay_seconds"),
                         deserializeEvent(rs.getString("payload_json")),
-                        rs.getInt("attempts")
+                        rs.getInt("attempts"),
+                        rs.getString("lease_token")
                 ),
-                nowTs, nowTs, limit, leaseTs
+                nowTs, nowTs, limit, leaseTs, leaseToken
         );
     }
 
     @Override
     public void markSent(long outboxId) {
-        jdbc.update("UPDATE webhook_outbox SET status = 'SENT', locked_until = NULL WHERE id = ?", outboxId);
+        jdbc.update("UPDATE webhook_outbox SET status = 'SENT', locked_until = NULL, lease_token = NULL WHERE id = ?", outboxId);
+    }
+
+    @Override
+    public boolean markSent(long outboxId, String leaseToken) {
+        int updated = jdbc.update(
+                "UPDATE webhook_outbox SET status = 'SENT', locked_until = NULL, lease_token = NULL WHERE id = ? AND lease_token = ?",
+                outboxId, leaseToken
+        );
+        return updated > 0;
     }
 
     @Override
     public void markFailed(long outboxId, Instant nextAvailableAt) {
         jdbc.update(
-                "UPDATE webhook_outbox SET attempts = attempts + 1, available_at = ?, locked_until = NULL WHERE id = ?",
+                "UPDATE webhook_outbox SET attempts = attempts + 1, available_at = ?, locked_until = NULL, lease_token = NULL WHERE id = ?",
                 Timestamp.from(nextAvailableAt),
                 outboxId
         );
     }
 
     @Override
+    public boolean markFailed(long outboxId, String leaseToken, Instant nextAvailableAt) {
+        int updated = jdbc.update(
+                "UPDATE webhook_outbox SET attempts = attempts + 1, available_at = ?, locked_until = NULL, lease_token = NULL WHERE id = ? AND lease_token = ?",
+                Timestamp.from(nextAvailableAt),
+                outboxId,
+                leaseToken
+        );
+        return updated > 0;
+    }
+
+    @Override
     public void markDead(long outboxId) {
-        jdbc.update("UPDATE webhook_outbox SET status = 'FAILED', locked_until = NULL WHERE id = ?", outboxId);
+        jdbc.update("UPDATE webhook_outbox SET status = 'FAILED', locked_until = NULL, lease_token = NULL WHERE id = ?", outboxId);
+    }
+
+    @Override
+    public boolean markDead(long outboxId, String leaseToken) {
+        int updated = jdbc.update(
+                "UPDATE webhook_outbox SET status = 'FAILED', locked_until = NULL, lease_token = NULL WHERE id = ? AND lease_token = ?",
+                outboxId, leaseToken
+        );
+        return updated > 0;
     }
 
     @Override

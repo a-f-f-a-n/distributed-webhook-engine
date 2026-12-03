@@ -104,11 +104,14 @@ class PostgresOutboxIntegrationTest {
         adapter.append(Destination.MAIN, 0, pending);
         var failedClaim = adapter.claimBatch(10, Duration.ofSeconds(30));
         assertEquals(1, failedClaim.size());
-        adapter.markDead(failedClaim.getFirst().id());
+        assertTrue(adapter.markDead(failedClaim.getFirst().id(), failedClaim.getFirst().leaseToken()));
         assertEquals(1L, adapter.countByStatus("FAILED"));
         assertEquals(1, adapter.replayFailedOutbox());
         assertEquals(0L, adapter.countByStatus("FAILED"));
-        assertEquals(1, adapter.claimBatch(10, Duration.ofSeconds(30)).size());
+        var reclaimedAfterReplay = adapter.claimBatch(10, Duration.ofSeconds(30));
+        assertEquals(1, reclaimedAfterReplay.size());
+        assertFalse(adapter.markSent(reclaimedAfterReplay.getFirst().id(), "stale-lease-token"));
+        assertTrue(adapter.markSent(reclaimedAfterReplay.getFirst().id(), reclaimedAfterReplay.getFirst().leaseToken()));
     }
 
     @Test

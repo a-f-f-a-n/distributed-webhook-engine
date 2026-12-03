@@ -84,4 +84,23 @@ class OutboxPublisherTest {
         assertEquals(0L, outbox.countByStatus("FAILED"));
         assertEquals(1L, outbox.countByStatus("PENDING"));
     }
+
+    @Test
+    void rejectsStaleOutboxLeaseTokenAfterLeaseExpiryAndReclaim() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-03T12:00:00Z"));
+        InMemoryOutboxAdapter outbox = new InMemoryOutboxAdapter(clock);
+        outbox.append(Destination.MAIN, 0, new WebhookEvent(
+                "evt-lease-fence", "ep-1", "ping", "{}", Map.of(), 0,
+                DeliveryStatus.PENDING, clock.instant(), null, null
+        ));
+
+        var worker1 = outbox.claimBatch(10, Duration.ofSeconds(30)).getFirst();
+        clock.advance(Duration.ofSeconds(31));
+        var worker2 = outbox.claimBatch(10, Duration.ofSeconds(30)).getFirst();
+
+        org.junit.jupiter.api.Assertions.assertFalse(outbox.markSent(worker1.id(), worker1.leaseToken()));
+        org.junit.jupiter.api.Assertions.assertFalse(outbox.markFailed(worker1.id(), worker1.leaseToken(), clock.instant().plusSeconds(5)));
+        org.junit.jupiter.api.Assertions.assertFalse(outbox.markDead(worker1.id(), worker1.leaseToken()));
+        org.junit.jupiter.api.Assertions.assertTrue(outbox.markSent(worker2.id(), worker2.leaseToken()));
+    }
 }
