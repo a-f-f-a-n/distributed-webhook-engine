@@ -93,4 +93,19 @@ class CircuitBreakerTest {
         assertEquals(State.CLOSED, cb.getState("ep-3"));
         assertTrue(cb.allowRequest("ep-3"));
     }
+
+    @Test
+    void releasesHalfOpenProbeWhenNotCompleted() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-02T12:00:00Z"));
+        CircuitBreaker cb = new CircuitBreaker(1, Duration.ofSeconds(10), 1, clock);
+
+        cb.recordFailure("ep-4");
+        clock.advance(Duration.ofSeconds(10));
+        assertTrue(cb.allowRequest("ep-4"));
+        assertFalse(cb.allowRequest("ep-4"));
+
+        // Release without completing -> next probe is allowed
+        cb.releaseProbe("ep-4");
+        assertTrue(cb.allowRequest("ep-4"));
+    }
 }

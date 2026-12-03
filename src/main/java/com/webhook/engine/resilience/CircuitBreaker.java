@@ -84,6 +84,14 @@ public class CircuitBreaker {
                 .onFailure(minimumCalls, failureRateThreshold, clock.instant());
     }
 
+    public void releaseProbe(String key) {
+        Objects.requireNonNull(key, "key must not be null");
+        EndpointCircuit circuit = circuits.get(key);
+        if (circuit != null) {
+            circuit.releaseHalfOpenProbe();
+        }
+    }
+
     public State getState(String key) {
         EndpointCircuit circuit = circuits.get(key);
         if (circuit == null) {
@@ -156,6 +164,12 @@ public class CircuitBreaker {
             if (window.count() >= minimumCalls && window.failureRate() >= failureRateThreshold) {
                 state = State.OPEN;
                 openedAt = now;
+            }
+        }
+
+        synchronized void releaseHalfOpenProbe() {
+            if (state == State.HALF_OPEN) {
+                halfOpenInFlight = Math.max(0, halfOpenInFlight - 1);
             }
         }
 

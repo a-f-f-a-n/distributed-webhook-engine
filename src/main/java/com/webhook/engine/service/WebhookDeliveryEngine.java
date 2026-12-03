@@ -300,74 +300,85 @@ public class WebhookDeliveryEngine {
             return scheduleRetryOrDeadLetter(current, 0, "Circuit breaker OPEN for endpoint " + endpoint.id(), false);
         }
 
-        if (!rateLimiter.tryAcquire(endpoint.id(), endpoint.burstCapacity(), endpoint.maxRequestsPerSecond())) {
-            rateLimitedCounter.increment();
-            Duration delay = Duration.ofSeconds(1);
-            WebhookEvent rescheduled = current.withRetry(current.attemptCount(), now.plus(delay), "Rate limit exceeded");
-            transitionWithOutbox(current, rescheduled, OutboxPort.Destination.MAIN, (int) delay.toSeconds());
-            return DeliveryResult.retryScheduled(429, "Rate limit exceeded");
-        }
-
-        String plaintextSecret = secretEncryptor != null
-                ? secretEncryptor.decrypt(endpoint.signingSecret())
-                : endpoint.signingSecret();
-        String signature = hmacSigner.sign(plaintextSecret, now, current.payload());
-
-        Map<String, String> headers = new HashMap<>();
-        current.headers().forEach((k, v) -> {
-            if (k != null && !k.toLowerCase().startsWith("x-webhook-")) {
-                headers.put(k, v);
+        boolean probeCompleted = false;
+        try {
+            if (!rateLimiter.tryAcquire(endpoint.id(), endpoint.burstCapacity(), endpoint.maxRequestsPerSecond())) {
+                rateLimitedCounter.increment();
+                Duration delay = Duration.ofSeconds(1);
+                WebhookEvent rescheduled = current.withRetry(current.attemptCount(), now.plus(delay), "Rate limit exceeded");
+                transitionWithOutbox(current, rescheduled, OutboxPort.Destination.MAIN, (int) delay.toSeconds());
+                return DeliveryResult.retryScheduled(429, "Rate limit exceeded");
             }
-        });
-        headers.put(HEADER_SIGNATURE, signature);
-        headers.put(HEADER_EVENT_ID, current.eventId());
-        headers.put(HEADER_EVENT_TYPE, current.eventType());
-        headers.put(HEADER_TIMESTAMP, Long.toString(now.getEpochSecond()));
 
-        long startNanos = System.nanoTime();
-        HttpResponse response = httpClient.post(endpoint.targetUrl(), current.payload(), headers);
-        long elapsedNanos = System.nanoTime() - startNanos;
-        Duration latency = Duration.ofNanos(elapsedNanos);
-        deliveryTimer.record(elapsedNanos, TimeUnit.NANOSECONDS);
+            String plaintextSecret = secretEncryptor != null
+                    ? secretEncryptor.decrypt(endpoint.signingSecret())
+                    : endpoint.signingSecret();
+            String signature = hmacSigner.sign(plaintextSecret, now, current.payload());
 
-        int nextAttemptNumber = current.attemptCount() + 1;
-        boolean success = response.is2xx();
-        String error = success ? null : (response.errorMessage() != null
-                ? response.errorMessage()
-                : "HTTP " + response.statusCode());
+            Map<String, String> headers = new HashMap<>();
+            current.headers().forEach((k, v) -> {
+                if (k != null && !k.toLowerCase().startsWith("x-webhook-")) {
+                    headers.put(k, v);
+                }
+            });
+            headers.put(HEADER_SIGNATURE, signature);
+            headers.put(HEADER_EVENT_ID, current.eventId());
+            headers.put(HEADER_EVENT_TYPE, current.eventType());
+            headers.put(HEADER_TIMESTAMP, Long.toString(now.getEpochSecond()));
 
-        repository.recordAttempt(new DeliveryAttempt(
-                current.eventId(),
-                current.replayGeneration(),
-                nextAttemptNumber,
-                response.statusCode(),
-                success,
-                error,
-                latency,
-                now
-        ));
+            long startNanos = System.nanoTime();
+            HttpResponse response = httpClient.post(endpoint.targetUrl(), current.payload(), headers);
+            long elapsedNanos = System.nanoTime() - startNanos;
+            Duration latency = Duration.ofNanos(elapsedNanos);
+            deliveryTimer.record(elapsedNanos, TimeUnit.NANOSECONDS);
 
-        if (success) {
-            successCounter.increment();
-            circuitBreaker.recordSuccess(endpoint.id());
-            WebhookEvent delivered = current.withDelivered();
-            repository.transitionEventState(current, delivered);
-            log.debug("Delivered webhook event {} to {} on attempt {}", current.eventId(), endpoint.targetUrl(), nextAttemptNumber);
-            return DeliveryResult.success(response.statusCode());
-        }
+            int nextAttemptNumber = current.attemptCount() + 1;
+            boolean success = response.is2xx();
+            String error = success ? null : (response.errorMessage() != null
+                    ? response.errorMessage()
+                    : "HTTP " + response.statusCode());
 
-        failureCounter.increment();
-        if (!isRetryableStatus(response.statusCode())) {
-            WebhookEvent dead = current.withDeadLetter(nextAttemptNumber, "Permanent failure: " + error);
-            if (transitionWithOutbox(current, dead, OutboxPort.Destination.DLQ, 0)) {
-                dlqCounter.increment();
+            repository.recordAttempt(new DeliveryAttempt(
+                    current.eventId(),
+                    current.replayGeneration(),
+                    nextAttemptNumber,
+                    response.statusCode(),
+                    success,
+                    error,
+                    latency,
+                    now
+            ));
+
+            if (success) {
+                successCounter.increment();
+                circuitBreaker.recordSuccess(endpoint.id());
+                probeCompleted = true;
+                WebhookEvent delivered = current.withDelivered();
+                repository.transitionEventState(current, delivered);
+                log.debug("Delivered webhook event {} to {} on attempt {}", current.eventId(), endpoint.targetUrl(), nextAttemptNumber);
+                return DeliveryResult.success(response.statusCode());
             }
-            log.warn("Permanent HTTP {} for event {}; moved directly to DLQ", response.statusCode(), current.eventId());
-            return DeliveryResult.deadLettered(response.statusCode(), error);
-        }
 
-        circuitBreaker.recordFailure(endpoint.id());
-        return scheduleRetryOrDeadLetter(current, response.statusCode(), error, true);
+            failureCounter.increment();
+            if (!isRetryableStatus(response.statusCode())) {
+                circuitBreaker.recordSuccess(endpoint.id());
+                probeCompleted = true;
+                WebhookEvent dead = current.withDeadLetter(nextAttemptNumber, "Permanent failure: " + error);
+                if (transitionWithOutbox(current, dead, OutboxPort.Destination.DLQ, 0)) {
+                    dlqCounter.increment();
+                }
+                log.warn("Permanent HTTP {} for event {}; moved directly to DLQ", response.statusCode(), current.eventId());
+                return DeliveryResult.deadLettered(response.statusCode(), error);
+            }
+
+            circuitBreaker.recordFailure(endpoint.id());
+            probeCompleted = true;
+            return scheduleRetryOrDeadLetter(current, response.statusCode(), error, true);
+        } finally {
+            if (!probeCompleted) {
+                circuitBreaker.releaseProbe(endpoint.id());
+            }
+        }
     }
 
     static boolean isRetryableStatus(int statusCode) {
