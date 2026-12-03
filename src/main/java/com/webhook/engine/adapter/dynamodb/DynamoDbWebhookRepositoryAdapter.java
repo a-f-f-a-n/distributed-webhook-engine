@@ -119,7 +119,22 @@ public class DynamoDbWebhookRepositoryAdapter implements WebhookRepositoryPort {
             return Optional.empty();
         }
         Map<String, AttributeValue> item = response.item();
-        return Optional.of(new WebhookEvent(
+        return Optional.of(mapEvent(response.item()));
+    }
+
+    @Override
+    public List<WebhookEvent> findEventsByStatus(DeliveryStatus status) {
+        var response = dynamoDbClient.scan(software.amazon.awssdk.services.dynamodb.model.ScanRequest.builder()
+                .tableName(eventsTable)
+                .filterExpression("#st = :status")
+                .expressionAttributeNames(Map.of("#st", "status"))
+                .expressionAttributeValues(Map.of(":status", AttributeValue.fromS(status.name())))
+                .build());
+        return response.items().stream().map(this::mapEvent).toList();
+    }
+
+    private WebhookEvent mapEvent(Map<String, AttributeValue> item) {
+        return new WebhookEvent(
                 item.get("eventId").s(),
                 item.get("endpointId").s(),
                 item.get("eventType").s(),
@@ -130,7 +145,7 @@ public class DynamoDbWebhookRepositoryAdapter implements WebhookRepositoryPort {
                 Instant.parse(item.get("createdAt").s()),
                 item.containsKey("nextAttemptAt") ? Instant.parse(item.get("nextAttemptAt").s()) : null,
                 item.containsKey("lastError") ? item.get("lastError").s() : null
-        ));
+        );
     }
 
     @Override

@@ -1,6 +1,7 @@
 package com.webhook.engine.adapter.memory;
 
 import com.webhook.engine.domain.DeliveryAttempt;
+import com.webhook.engine.domain.DeliveryStatus;
 import com.webhook.engine.domain.WebhookEndpoint;
 import com.webhook.engine.domain.WebhookEvent;
 import com.webhook.engine.port.WebhookRepositoryPort;
@@ -36,6 +37,13 @@ public class InMemoryWebhookRepositoryAdapter implements WebhookRepositoryPort {
     @Override
     public Optional<WebhookEvent> findEventById(String eventId) {
         return Optional.ofNullable(events.get(eventId));
+    }
+
+    @Override
+    public List<WebhookEvent> findEventsByStatus(DeliveryStatus status) {
+        return events.values().stream()
+                .filter(e -> e.status() == status)
+                .toList();
     }
 
     @Override

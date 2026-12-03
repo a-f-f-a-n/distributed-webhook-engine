@@ -214,4 +214,49 @@ class WebhookDeliveryEngineTest {
         assertTrue(deliveredOrder.contains("t2-1"));
         assertTrue(deliveredOrder.contains("t2-2"));
     }
+
+    @Test
+    void rejectsDuplicateIdempotencyKeyAndReplaysDeadLetters() {
+        io.micrometer.core.instrument.simple.SimpleMeterRegistry registry =
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        WebhookHttpClientPort failingThenOk = new WebhookHttpClientPort() {
+            int calls = 0;
+            @Override
+            public HttpResponse post(String url, String body, Map<String, String> headers) {
+                calls++;
+                return calls == 1 ? new HttpResponse(500, "err", null) : new HttpResponse(200, "ok", null);
+            }
+        };
+
+        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
+                repository, queue, failingThenOk, signer, rateLimiter, circuitBreaker, backoff,
+                new com.webhook.engine.resilience.DeficitRoundRobinScheduler<>(),
+                new com.webhook.engine.adapter.memory.InMemoryIdempotencyStoreAdapter(clock),
+                registry, 1, clock
+        );
+
+        WebhookEvent event = new WebhookEvent(
+                "evt-idem", "ep-1", "order.paid", "{}",
+                Map.of(), 0, DeliveryStatus.PENDING, clock.instant(), null, null
+        );
+        engine.submit(event, "idem-key-1");
+
+        org.junit.jupiter.api.Assertions.assertThrows(
+                DuplicateEventException.class,
+                () -> engine.submit(event, "idem-key-1")
+        );
+
+        // First delivery fails with maxAttempts=1 -> DEAD_LETTER
+        assertEquals(DeliveryStatus.DEAD_LETTER, engine.deliver(event).resultingStatus());
+        assertEquals(1.0, registry.counter("webhook.delivery.dlq").count());
+
+        // Replay DLQ -> reset to PENDING and re-enqueued -> second delivery succeeds
+        int replayed = engine.replayDeadLetters("ep-1");
+        assertEquals(1, replayed);
+
+        WebhookEvent reset = repository.findEventById("evt-idem").orElseThrow();
+        assertEquals(DeliveryStatus.PENDING, reset.status());
+        assertTrue(engine.deliver(reset).delivered());
+        assertEquals(1.0, registry.counter("webhook.delivery.success").count());
+    }
 }

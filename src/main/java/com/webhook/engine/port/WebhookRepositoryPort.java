@@ -1,6 +1,7 @@
 package com.webhook.engine.port;
 
 import com.webhook.engine.domain.DeliveryAttempt;
+import com.webhook.engine.domain.DeliveryStatus;
 import com.webhook.engine.domain.WebhookEndpoint;
 import com.webhook.engine.domain.WebhookEvent;
 
@@ -16,6 +17,8 @@ public interface WebhookRepositoryPort {
     void saveEvent(WebhookEvent event);
 
     Optional<WebhookEvent> findEventById(String eventId);
+
+    List<WebhookEvent> findEventsByStatus(DeliveryStatus status);
 
     void recordAttempt(DeliveryAttempt attempt);
 

@@ -1,9 +1,12 @@
 package com.webhook.engine.service;
 
+import com.webhook.engine.adapter.memory.InMemoryIdempotencyStoreAdapter;
 import com.webhook.engine.domain.DeliveryAttempt;
 import com.webhook.engine.domain.DeliveryResult;
+import com.webhook.engine.domain.DeliveryStatus;
 import com.webhook.engine.domain.WebhookEndpoint;
 import com.webhook.engine.domain.WebhookEvent;
+import com.webhook.engine.port.IdempotencyStorePort;
 import com.webhook.engine.port.WebhookHttpClientPort;
 import com.webhook.engine.port.WebhookHttpClientPort.HttpResponse;
 import com.webhook.engine.port.WebhookQueuePort;
@@ -13,6 +16,10 @@ import com.webhook.engine.resilience.DeficitRoundRobinScheduler;
 import com.webhook.engine.resilience.ExponentialBackoffJitter;
 import com.webhook.engine.resilience.TokenBucketRateLimiter;
 import com.webhook.engine.security.HmacSigner;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -24,6 +31,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 
 public class WebhookDeliveryEngine {
 
@@ -33,6 +41,7 @@ public class WebhookDeliveryEngine {
     public static final String HEADER_EVENT_ID = "X-Webhook-Event-Id";
     public static final String HEADER_EVENT_TYPE = "X-Webhook-Event-Type";
     public static final String HEADER_TIMESTAMP = "X-Webhook-Timestamp";
+    private static final Duration IDEMPOTENCY_TTL = Duration.ofHours(24);
 
     private final WebhookRepositoryPort repository;
     private final WebhookQueuePort queue;
@@ -42,8 +51,16 @@ public class WebhookDeliveryEngine {
     private final CircuitBreaker circuitBreaker;
     private final ExponentialBackoffJitter backoff;
     private final DeficitRoundRobinScheduler<WebhookEvent> scheduler;
+    private final IdempotencyStorePort idempotencyStore;
     private final int maxAttempts;
     private final Clock clock;
+
+    private final Counter successCounter;
+    private final Counter failureCounter;
+    private final Counter dlqCounter;
+    private final Counter rateLimitedCounter;
+    private final Counter circuitOpenCounter;
+    private final Timer deliveryTimer;
 
     public WebhookDeliveryEngine(
             WebhookRepositoryPort repository,
@@ -56,7 +73,8 @@ public class WebhookDeliveryEngine {
             int maxAttempts,
             Clock clock) {
         this(repository, queue, httpClient, hmacSigner, rateLimiter, circuitBreaker, backoff,
-                new DeficitRoundRobinScheduler<>(), maxAttempts, clock);
+                new DeficitRoundRobinScheduler<>(), new InMemoryIdempotencyStoreAdapter(clock),
+                new SimpleMeterRegistry(), maxAttempts, clock);
     }
 
     public WebhookDeliveryEngine(
@@ -68,6 +86,8 @@ public class WebhookDeliveryEngine {
             CircuitBreaker circuitBreaker,
             ExponentialBackoffJitter backoff,
             DeficitRoundRobinScheduler<WebhookEvent> scheduler,
+            IdempotencyStorePort idempotencyStore,
+            MeterRegistry meterRegistry,
             int maxAttempts,
             Clock clock) {
         this.repository = Objects.requireNonNull(repository);
@@ -78,19 +98,64 @@ public class WebhookDeliveryEngine {
         this.circuitBreaker = Objects.requireNonNull(circuitBreaker);
         this.backoff = Objects.requireNonNull(backoff);
         this.scheduler = Objects.requireNonNull(scheduler);
+        this.idempotencyStore = Objects.requireNonNull(idempotencyStore);
         if (maxAttempts <= 0) {
             throw new IllegalArgumentException("maxAttempts must be > 0");
         }
         this.maxAttempts = maxAttempts;
         this.clock = Objects.requireNonNull(clock);
+
+        Objects.requireNonNull(meterRegistry);
+        this.successCounter = meterRegistry.counter("webhook.delivery.success");
+        this.failureCounter = meterRegistry.counter("webhook.delivery.failure");
+        this.dlqCounter = meterRegistry.counter("webhook.delivery.dlq");
+        this.rateLimitedCounter = meterRegistry.counter("webhook.delivery.rate_limited");
+        this.circuitOpenCounter = meterRegistry.counter("webhook.delivery.circuit_open");
+        this.deliveryTimer = meterRegistry.timer("webhook.delivery.latency");
     }
 
     public WebhookEvent submit(WebhookEvent event) {
+        return submit(event, null);
+    }
+
+    public WebhookEvent submit(WebhookEvent event, String idempotencyKey) {
         repository.findEndpointById(event.endpointId())
                 .orElseThrow(() -> new IllegalArgumentException("Unknown endpoint: " + event.endpointId()));
+        if (idempotencyKey != null && !idempotencyKey.isBlank()) {
+            boolean acquired = idempotencyStore.tryAcquire(idempotencyKey, IDEMPOTENCY_TTL);
+            if (!acquired) {
+                throw new DuplicateEventException(idempotencyKey);
+            }
+        }
         repository.saveEvent(event);
         queue.enqueue(event);
         return event;
+    }
+
+    public int replayDeadLetters(String endpointIdFilter) {
+        List<WebhookEvent> deadLetters = repository.findEventsByStatus(DeliveryStatus.DEAD_LETTER);
+        int replayed = 0;
+        for (WebhookEvent dead : deadLetters) {
+            if (endpointIdFilter != null && !endpointIdFilter.isBlank() && !endpointIdFilter.equals(dead.endpointId())) {
+                continue;
+            }
+            WebhookEvent reset = new WebhookEvent(
+                    dead.eventId(),
+                    dead.endpointId(),
+                    dead.eventType(),
+                    dead.payload(),
+                    dead.headers(),
+                    0,
+                    DeliveryStatus.PENDING,
+                    dead.createdAt(),
+                    null,
+                    null
+            );
+            repository.saveEvent(reset);
+            queue.enqueue(reset);
+            replayed++;
+        }
+        return replayed;
     }
 
     @Scheduled(fixedDelayString = "${webhook.engine.poll-interval-ms:200}")
@@ -115,14 +180,17 @@ public class WebhookDeliveryEngine {
             WebhookEvent dead = event.withDeadLetter(event.attemptCount(), reason);
             repository.saveEvent(dead);
             queue.enqueueDeadLetter(dead);
+            dlqCounter.increment();
             return DeliveryResult.deadLettered(0, reason);
         }
 
         if (!circuitBreaker.allowRequest(endpoint.id())) {
+            circuitOpenCounter.increment();
             return scheduleRetryOrDeadLetter(event, 0, "Circuit breaker OPEN for endpoint " + endpoint.id(), false);
         }
 
         if (!rateLimiter.tryAcquire(endpoint.id(), endpoint.burstCapacity(), endpoint.maxRequestsPerSecond())) {
+            rateLimitedCounter.increment();
             Duration delay = Duration.ofSeconds(1);
             WebhookEvent rescheduled = event.withRetry(event.attemptCount(), clock.instant().plus(delay), "Rate limit exceeded");
             repository.saveEvent(rescheduled);
@@ -141,7 +209,9 @@ public class WebhookDeliveryEngine {
 
         long startNanos = System.nanoTime();
         HttpResponse response = httpClient.post(endpoint.targetUrl(), event.payload(), headers);
-        Duration latency = Duration.ofNanos(System.nanoTime() - startNanos);
+        long elapsedNanos = System.nanoTime() - startNanos;
+        Duration latency = Duration.ofNanos(elapsedNanos);
+        deliveryTimer.record(elapsedNanos, TimeUnit.NANOSECONDS);
 
         int nextAttemptNumber = event.attemptCount() + 1;
         boolean success = response.is2xx();
@@ -160,6 +230,7 @@ public class WebhookDeliveryEngine {
         ));
 
         if (success) {
+            successCounter.increment();
             circuitBreaker.recordSuccess(endpoint.id());
             WebhookEvent delivered = event.withDelivered();
             repository.saveEvent(delivered);
@@ -167,6 +238,7 @@ public class WebhookDeliveryEngine {
             return DeliveryResult.success(response.statusCode());
         }
 
+        failureCounter.increment();
         circuitBreaker.recordFailure(endpoint.id());
         return scheduleRetryOrDeadLetter(event, response.statusCode(), error, true);
     }
@@ -177,6 +249,7 @@ public class WebhookDeliveryEngine {
             WebhookEvent dead = event.withDeadLetter(nextAttemptCount, error);
             repository.saveEvent(dead);
             queue.enqueueDeadLetter(dead);
+            dlqCounter.increment();
             log.warn("Moved webhook event {} to DLQ after {} attempts: {}", event.eventId(), nextAttemptCount, error);
             return DeliveryResult.deadLettered(statusCode, error);
         }

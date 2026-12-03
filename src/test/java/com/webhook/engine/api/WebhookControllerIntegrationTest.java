@@ -82,5 +82,21 @@ class WebhookControllerIntegrationTest {
 
         mockMvc.perform(get("/api/v1/webhooks/{eventId}", eventId))
                 .andExpect(status().isOk());
+
+        // Idempotency-Key: first request accepted (202), duplicate rejected (409)
+        mockMvc.perform(post("/api/v1/webhooks/dispatch")
+                        .header("Idempotency-Key", "req-idem-123")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(dispatchJson))
+                .andExpect(status().isAccepted());
+
+        mockMvc.perform(post("/api/v1/webhooks/dispatch")
+                        .header("Idempotency-Key", "req-idem-123")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(dispatchJson))
+                .andExpect(status().isConflict());
+
+        mockMvc.perform(post("/api/v1/dlq/replay"))
+                .andExpect(status().isOk());
     }
 }

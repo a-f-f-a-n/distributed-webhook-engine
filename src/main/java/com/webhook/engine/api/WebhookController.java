@@ -16,11 +16,14 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 @RestController
@@ -59,7 +62,9 @@ public class WebhookController {
     }
 
     @PostMapping("/webhooks/dispatch")
-    public ResponseEntity<DispatchWebhookResponse> dispatch(@Valid @RequestBody DispatchWebhookRequest request) {
+    public ResponseEntity<DispatchWebhookResponse> dispatch(
+            @Valid @RequestBody DispatchWebhookRequest request,
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
         WebhookEvent event = new WebhookEvent(
                 UUID.randomUUID().toString(),
                 request.endpointId(),
@@ -72,7 +77,7 @@ public class WebhookController {
                 null,
                 null
         );
-        deliveryEngine.submit(event);
+        deliveryEngine.submit(event, idempotencyKey);
         return ResponseEntity.accepted().body(new DispatchWebhookResponse(event.eventId(), event.status()));
     }
 
@@ -86,5 +91,12 @@ public class WebhookController {
     @GetMapping("/webhooks/{eventId}/attempts")
     public List<DeliveryAttempt> getAttempts(@PathVariable String eventId) {
         return repository.findAttemptsByEventId(eventId);
+    }
+
+    @PostMapping("/dlq/replay")
+    public ResponseEntity<Map<String, Integer>> replayDeadLetters(
+            @RequestParam(value = "endpointId", required = false) String endpointId) {
+        int replayed = deliveryEngine.replayDeadLetters(endpointId);
+        return ResponseEntity.ok(Map.of("replayedCount", replayed));
     }
 }
