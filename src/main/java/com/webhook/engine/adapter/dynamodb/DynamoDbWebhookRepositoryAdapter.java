@@ -184,7 +184,42 @@ public class DynamoDbWebhookRepositoryAdapter implements WebhookRepositoryPort {
         return response.items().stream().map(this::mapEvent).toList();
     }
 
+    @Override
+    public boolean tryClaimForDelivery(
+            String eventId,
+            int expectedReplayGeneration,
+            long expectedVersion,
+            Instant now,
+            Instant leaseUntil) {
+        try {
+            dynamoDbClient.updateItem(software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest.builder()
+                    .tableName(eventsTable)
+                    .key(Map.of("eventId", AttributeValue.fromS(eventId)))
+                    .updateExpression("SET deliveryLeaseUntil = :lease")
+                    .conditionExpression("replayGeneration = :gen AND version = :ver AND (#st = :pending OR #st = :retry) AND (attribute_not_exists(deliveryLeaseUntil) OR deliveryLeaseUntil <= :now)")
+                    .expressionAttributeNames(Map.of("#st", "status"))
+                    .expressionAttributeValues(Map.of(
+                            ":lease", AttributeValue.fromS(leaseUntil.toString()),
+                            ":gen", AttributeValue.fromN(Integer.toString(expectedReplayGeneration)),
+                            ":ver", AttributeValue.fromN(Long.toString(expectedVersion)),
+                            ":pending", AttributeValue.fromS(DeliveryStatus.PENDING.name()),
+                            ":retry", AttributeValue.fromS(DeliveryStatus.RETRY_SCHEDULED.name()),
+                            ":now", AttributeValue.fromS(now.toString())
+                    ))
+                    .build());
+            return true;
+        } catch (software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException e) {
+            return false;
+        }
+    }
+
     private WebhookEvent mapEvent(Map<String, AttributeValue> item) {
+        int replayGen = item.containsKey("replayGeneration")
+                ? Integer.parseInt(item.get("replayGeneration").n())
+                : 0;
+        long version = item.containsKey("version")
+                ? Long.parseLong(item.get("version").n())
+                : 0L;
         return new WebhookEvent(
                 item.get("eventId").s(),
                 item.get("endpointId").s(),
@@ -192,6 +227,8 @@ public class DynamoDbWebhookRepositoryAdapter implements WebhookRepositoryPort {
                 item.get("payload").s(),
                 deserializeHeaders(item.get("headers").s()),
                 Integer.parseInt(item.get("attemptCount").n()),
+                replayGen,
+                version,
                 DeliveryStatus.valueOf(item.get("status").s()),
                 Instant.parse(item.get("createdAt").s()),
                 item.containsKey("nextAttemptAt") ? Instant.parse(item.get("nextAttemptAt").s()) : null,

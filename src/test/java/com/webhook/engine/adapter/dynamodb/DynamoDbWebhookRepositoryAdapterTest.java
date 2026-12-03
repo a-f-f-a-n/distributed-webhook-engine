@@ -114,6 +114,8 @@ class DynamoDbWebhookRepositoryAdapterTest {
                         "payload", AttributeValue.fromS("{}"),
                         "headers", AttributeValue.fromS("{}"),
                         "attemptCount", AttributeValue.fromN("5"),
+                        "replayGeneration", AttributeValue.fromN("2"),
+                        "version", AttributeValue.fromN("7"),
                         "status", AttributeValue.fromS("DEAD_LETTER"),
                         "createdAt", AttributeValue.fromS("2026-12-02T12:00:00Z")
                 )).build());
@@ -121,9 +123,23 @@ class DynamoDbWebhookRepositoryAdapterTest {
         List<WebhookEvent> deadLetters = adapter.findEventsByStatus(DeliveryStatus.DEAD_LETTER);
         assertEquals(1, deadLetters.size());
         assertEquals("evt-dlq", deadLetters.getFirst().eventId());
+        assertEquals(2, deadLetters.getFirst().replayGeneration());
+        assertEquals(7L, deadLetters.getFirst().version());
 
         ArgumentCaptor<QueryRequest> queryCaptor = ArgumentCaptor.forClass(QueryRequest.class);
         verify(dynamoDbClient).query(queryCaptor.capture());
         assertEquals("status-index", queryCaptor.getValue().indexName());
+    }
+
+    @Test
+    void claimsDeliveryConditionallyWithLease() {
+        when(dynamoDbClient.updateItem(any(software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest.class)))
+                .thenReturn(software.amazon.awssdk.services.dynamodb.model.UpdateItemResponse.builder().build())
+                .thenThrow(software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException.builder().message("claimed").build());
+
+        Instant now = Instant.parse("2026-12-02T12:00:00Z");
+        assertTrue(adapter.tryClaimForDelivery("evt-1", 0, 1L, now, now.plusSeconds(30)));
+        org.junit.jupiter.api.Assertions.assertFalse(
+                adapter.tryClaimForDelivery("evt-1", 0, 1L, now, now.plusSeconds(30)));
     }
 }
