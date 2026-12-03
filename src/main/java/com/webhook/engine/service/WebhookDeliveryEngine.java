@@ -42,6 +42,7 @@ public class WebhookDeliveryEngine {
     public static final String HEADER_EVENT_TYPE = "X-Webhook-Event-Type";
     public static final String HEADER_TIMESTAMP = "X-Webhook-Timestamp";
     private static final Duration IDEMPOTENCY_TTL = Duration.ofHours(24);
+    private static final Duration ENDPOINT_CACHE_TTL = Duration.ofSeconds(30);
 
     private final WebhookRepositoryPort repository;
     private final WebhookQueuePort queue;
@@ -54,6 +55,10 @@ public class WebhookDeliveryEngine {
     private final IdempotencyStorePort idempotencyStore;
     private final int maxAttempts;
     private final Clock clock;
+    private final java.util.concurrent.ConcurrentMap<String, CachedEndpoint> endpointCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private record CachedEndpoint(WebhookEndpoint endpoint, Instant expiresAt) {}
 
     private final Counter successCounter;
     private final Counter failureCounter;
@@ -119,7 +124,7 @@ public class WebhookDeliveryEngine {
     }
 
     public WebhookEvent submit(WebhookEvent event, String idempotencyKey) {
-        repository.findEndpointById(event.endpointId())
+        resolveEndpoint(event.endpointId())
                 .orElseThrow(() -> new IllegalArgumentException("Unknown endpoint: " + event.endpointId()));
         if (idempotencyKey != null && !idempotencyKey.isBlank()) {
             boolean acquired = idempotencyStore.tryAcquire(idempotencyKey, IDEMPOTENCY_TTL);
@@ -162,7 +167,7 @@ public class WebhookDeliveryEngine {
     public void pollAndDeliver() {
         List<WebhookEvent> polled = queue.poll(50);
         for (WebhookEvent event : polled) {
-            String tenantKey = repository.findEndpointById(event.endpointId())
+            String tenantKey = resolveEndpoint(event.endpointId())
                     .map(WebhookEndpoint::tenantId)
                     .orElse(event.endpointId());
             scheduler.enqueue(tenantKey, event);
@@ -179,7 +184,7 @@ public class WebhookDeliveryEngine {
     }
 
     public DeliveryResult deliver(WebhookEvent event) {
-        WebhookEndpoint endpoint = repository.findEndpointById(event.endpointId()).orElse(null);
+        WebhookEndpoint endpoint = resolveEndpoint(event.endpointId()).orElse(null);
         if (endpoint == null || !endpoint.enabled()) {
             String reason = endpoint == null ? "Endpoint not found" : "Endpoint disabled";
             WebhookEvent dead = event.withDeadLetter(event.attemptCount(), reason);
@@ -266,5 +271,20 @@ public class WebhookDeliveryEngine {
         queue.enqueueDelayed(retryEvent, delay);
         log.info("Scheduled retry {} for webhook event {} in {} ms: {}", nextAttemptCount, event.eventId(), delay.toMillis(), error);
         return DeliveryResult.retryScheduled(statusCode, error);
+    }
+
+    public void invalidateEndpointCache(String endpointId) {
+        endpointCache.remove(endpointId);
+    }
+
+    private java.util.Optional<WebhookEndpoint> resolveEndpoint(String endpointId) {
+        Instant now = clock.instant();
+        CachedEndpoint cached = endpointCache.get(endpointId);
+        if (cached != null && cached.expiresAt().isAfter(now)) {
+            return java.util.Optional.of(cached.endpoint());
+        }
+        java.util.Optional<WebhookEndpoint> loaded = repository.findEndpointById(endpointId);
+        loaded.ifPresent(ep -> endpointCache.put(endpointId, new CachedEndpoint(ep, now.plus(ENDPOINT_CACHE_TTL))));
+        return loaded;
     }
 }

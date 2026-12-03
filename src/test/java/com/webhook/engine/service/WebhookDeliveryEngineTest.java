@@ -259,4 +259,40 @@ class WebhookDeliveryEngineTest {
         assertTrue(engine.deliver(reset).delivered());
         assertEquals(1.0, registry.counter("webhook.delivery.success").count());
     }
+
+    @Test
+    void cachesEndpointLookupsWithinTtl() {
+        java.util.concurrent.atomic.AtomicInteger lookups = new java.util.concurrent.atomic.AtomicInteger();
+        com.webhook.engine.port.WebhookRepositoryPort countingRepo = new com.webhook.engine.port.WebhookRepositoryPort() {
+            @Override public void saveEndpoint(WebhookEndpoint ep) { repository.saveEndpoint(ep); }
+            @Override public java.util.Optional<WebhookEndpoint> findEndpointById(String id) {
+                lookups.incrementAndGet();
+                return repository.findEndpointById(id);
+            }
+            @Override public void saveEvent(WebhookEvent ev) { repository.saveEvent(ev); }
+            @Override public java.util.Optional<WebhookEvent> findEventById(String id) { return repository.findEventById(id); }
+            @Override public java.util.List<WebhookEvent> findEventsByStatus(DeliveryStatus s) { return repository.findEventsByStatus(s); }
+            @Override public void recordAttempt(com.webhook.engine.domain.DeliveryAttempt a) { repository.recordAttempt(a); }
+            @Override public java.util.List<com.webhook.engine.domain.DeliveryAttempt> findAttemptsByEventId(String id) { return repository.findAttemptsByEventId(id); }
+        };
+
+        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
+                countingRepo, queue, (url, body, headers) -> new HttpResponse(200, "ok", null),
+                signer, rateLimiter, circuitBreaker, backoff, 3, clock
+        );
+
+        WebhookEvent event = new WebhookEvent(
+                "evt-cache", "ep-1", "ping", "{}", Map.of(), 0, DeliveryStatus.PENDING, clock.instant(), null, null
+        );
+        engine.submit(event);
+        engine.pollAndDeliver();
+
+        // submit + pollAndDeliver + deliver should only hit repository.findEndpointById once!
+        assertEquals(1, lookups.get());
+
+        // After 31s TTL expiry, next lookup refreshes from repository
+        clock.advance(Duration.ofSeconds(31));
+        engine.deliver(event);
+        assertEquals(2, lookups.get());
+    }
 }
