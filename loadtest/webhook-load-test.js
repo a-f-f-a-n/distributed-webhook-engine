@@ -33,35 +33,36 @@ export const options = {
   },
   thresholds: {
     http_req_duration: ['p(95)<200', 'p(99)<500'],
-    http_req_failed: ['rate<0.01'],
+    'http_req_failed{tenant:steady}': ['rate==0'],
   },
 };
 
-const API_KEY = __ENV.API_KEY || 'dev-api-key';
+const STEADY_API_KEY = __ENV.STEADY_API_KEY || __ENV.API_KEY || 'dev-api-key';
+const BURST_API_KEY = __ENV.BURST_API_KEY || 'tenant-b-key';
 
 export function setup() {
   const steadyRes = http.post(
     `${BASE_URL}/api/v1/endpoints`,
     JSON.stringify({
-      tenantId: 'tenant-steady',
+      tenantId: 'tenant-default',
       targetUrl: TARGET_URL,
       signingSecret: 'whsec_steady_loadtest',
       maxRequestsPerSecond: 50,
       burstCapacity: 100,
     }),
-    { headers: { 'Content-Type': 'application/json', 'X-Api-Key': API_KEY } }
+    { headers: { 'Content-Type': 'application/json', 'X-Api-Key': STEADY_API_KEY } }
   );
 
   const burstRes = http.post(
     `${BASE_URL}/api/v1/endpoints`,
     JSON.stringify({
-      tenantId: 'tenant-noisy',
+      tenantId: 'tenant-b',
       targetUrl: TARGET_URL,
       signingSecret: 'whsec_noisy_loadtest',
       maxRequestsPerSecond: 20,
       burstCapacity: 40,
     }),
-    { headers: { 'Content-Type': 'application/json', 'X-Api-Key': API_KEY } }
+    { headers: { 'Content-Type': 'application/json', 'X-Api-Key': BURST_API_KEY } }
   );
 
   return {
@@ -70,7 +71,7 @@ export function setup() {
   };
 }
 
-function sendEvent(endpointId, eventType) {
+function sendEvent(endpointId, apiKey, tenantTag, eventType) {
   const idemKey = `${endpointId}-${__VU}-${__ITER}-${Date.now()}`;
   const res = http.post(
     `${BASE_URL}/api/v1/webhooks/dispatch`,
@@ -82,9 +83,10 @@ function sendEvent(endpointId, eventType) {
     {
       headers: {
         'Content-Type': 'application/json',
-        'X-Api-Key': API_KEY,
+        'X-Api-Key': apiKey,
         'Idempotency-Key': idemKey,
       },
+      tags: { tenant: tenantTag },
     }
   );
 
@@ -97,10 +99,10 @@ function sendEvent(endpointId, eventType) {
 }
 
 export function dispatchSteady(data) {
-  sendEvent(data.steadyEndpointId, 'invoice.paid');
+  sendEvent(data.steadyEndpointId, STEADY_API_KEY, 'steady', 'invoice.paid');
   sleep(0.01);
 }
 
 export function dispatchBurst(data) {
-  sendEvent(data.burstEndpointId, 'event.burst');
+  sendEvent(data.burstEndpointId, BURST_API_KEY, 'noisy', 'event.burst');
 }
