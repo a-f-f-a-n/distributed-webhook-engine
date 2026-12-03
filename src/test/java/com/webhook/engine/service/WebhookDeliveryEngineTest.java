@@ -169,4 +169,49 @@ class WebhookDeliveryEngineTest {
         assertEquals(0, result.statusCode());
         assertTrue(result.errorMessage().contains("Circuit breaker OPEN"));
     }
+
+    @Test
+    void pollAndDeliverSchedulesFairlyAcrossTenants() {
+        repository.saveEndpoint(new WebhookEndpoint(
+                "ep-1-fair", "tenant-1", "https://hooks.tenant1.com/events",
+                "whsec_1", true, 50, 50, clock.instant()
+        ));
+        WebhookEndpoint tenantBEndpoint = new WebhookEndpoint(
+                "ep-2", "tenant-2", "https://hooks.tenant2.com/events",
+                "whsec_2", true, 50, 50, clock.instant()
+        );
+        repository.saveEndpoint(tenantBEndpoint);
+
+        java.util.List<String> deliveredOrder = new java.util.ArrayList<>();
+        WebhookHttpClientPort recordingClient = (url, body, headers) -> {
+            deliveredOrder.add(headers.get(WebhookDeliveryEngine.HEADER_EVENT_ID));
+            return new HttpResponse(200, "ok", null);
+        };
+
+        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
+                repository, queue, recordingClient, signer, rateLimiter, circuitBreaker, backoff, 3, clock
+        );
+
+        // Tenant 1 floods 12 events before Tenant 2 submits 2 events
+        for (int i = 1; i <= 12; i++) {
+            engine.submit(new WebhookEvent(
+                    "t1-" + i, "ep-1-fair", "ping", "{}",
+                    Map.of(), 0, DeliveryStatus.PENDING, clock.instant(), null, null
+            ));
+        }
+        engine.submit(new WebhookEvent(
+                "t2-1", "ep-2", "ping", "{}",
+                Map.of(), 0, DeliveryStatus.PENDING, clock.instant(), null, null
+        ));
+        engine.submit(new WebhookEvent(
+                "t2-2", "ep-2", "ping", "{}",
+                Map.of(), 0, DeliveryStatus.PENDING, clock.instant(), null, null
+        ));
+
+        // Single pollAndDeliver batch (size 10) includes both Tenant 2 events despite Tenant 1's flood
+        engine.pollAndDeliver();
+        assertEquals(10, deliveredOrder.size());
+        assertTrue(deliveredOrder.contains("t2-1"));
+        assertTrue(deliveredOrder.contains("t2-2"));
+    }
 }

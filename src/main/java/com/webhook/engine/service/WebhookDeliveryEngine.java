@@ -9,6 +9,7 @@ import com.webhook.engine.port.WebhookHttpClientPort.HttpResponse;
 import com.webhook.engine.port.WebhookQueuePort;
 import com.webhook.engine.port.WebhookRepositoryPort;
 import com.webhook.engine.resilience.CircuitBreaker;
+import com.webhook.engine.resilience.DeficitRoundRobinScheduler;
 import com.webhook.engine.resilience.ExponentialBackoffJitter;
 import com.webhook.engine.resilience.TokenBucketRateLimiter;
 import com.webhook.engine.security.HmacSigner;
@@ -40,6 +41,7 @@ public class WebhookDeliveryEngine {
     private final TokenBucketRateLimiter rateLimiter;
     private final CircuitBreaker circuitBreaker;
     private final ExponentialBackoffJitter backoff;
+    private final DeficitRoundRobinScheduler<WebhookEvent> scheduler;
     private final int maxAttempts;
     private final Clock clock;
 
@@ -53,6 +55,21 @@ public class WebhookDeliveryEngine {
             ExponentialBackoffJitter backoff,
             int maxAttempts,
             Clock clock) {
+        this(repository, queue, httpClient, hmacSigner, rateLimiter, circuitBreaker, backoff,
+                new DeficitRoundRobinScheduler<>(), maxAttempts, clock);
+    }
+
+    public WebhookDeliveryEngine(
+            WebhookRepositoryPort repository,
+            WebhookQueuePort queue,
+            WebhookHttpClientPort httpClient,
+            HmacSigner hmacSigner,
+            TokenBucketRateLimiter rateLimiter,
+            CircuitBreaker circuitBreaker,
+            ExponentialBackoffJitter backoff,
+            DeficitRoundRobinScheduler<WebhookEvent> scheduler,
+            int maxAttempts,
+            Clock clock) {
         this.repository = Objects.requireNonNull(repository);
         this.queue = Objects.requireNonNull(queue);
         this.httpClient = Objects.requireNonNull(httpClient);
@@ -60,6 +77,7 @@ public class WebhookDeliveryEngine {
         this.rateLimiter = Objects.requireNonNull(rateLimiter);
         this.circuitBreaker = Objects.requireNonNull(circuitBreaker);
         this.backoff = Objects.requireNonNull(backoff);
+        this.scheduler = Objects.requireNonNull(scheduler);
         if (maxAttempts <= 0) {
             throw new IllegalArgumentException("maxAttempts must be > 0");
         }
@@ -77,8 +95,15 @@ public class WebhookDeliveryEngine {
 
     @Scheduled(fixedDelayString = "${webhook.engine.poll-interval-ms:200}")
     public void pollAndDeliver() {
-        List<WebhookEvent> batch = queue.poll(10);
-        for (WebhookEvent event : batch) {
+        List<WebhookEvent> polled = queue.poll(50);
+        for (WebhookEvent event : polled) {
+            String tenantKey = repository.findEndpointById(event.endpointId())
+                    .map(WebhookEndpoint::tenantId)
+                    .orElse(event.endpointId());
+            scheduler.enqueue(tenantKey, event);
+        }
+        List<WebhookEvent> fairBatch = scheduler.pollBatch(10);
+        for (WebhookEvent event : fairBatch) {
             deliver(event);
         }
     }
