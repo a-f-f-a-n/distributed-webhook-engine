@@ -1,5 +1,6 @@
 package com.webhook.engine.service;
 
+import com.webhook.engine.port.IdempotencyStorePort;
 import com.webhook.engine.port.OutboxPort;
 import com.webhook.engine.port.OutboxPort.Destination;
 import com.webhook.engine.port.OutboxPort.OutboxEntry;
@@ -24,19 +25,31 @@ public class OutboxPublisher {
 
     private static final Logger log = LoggerFactory.getLogger(OutboxPublisher.class);
     private static final Duration LEASE_DURATION = Duration.ofSeconds(30);
+    private static final Duration SENT_OUTBOX_RETENTION = Duration.ofHours(24);
     private static final int MAX_OUTBOX_ATTEMPTS = 10;
 
     private final OutboxPort outbox;
     private final WebhookQueuePort queue;
+    private final IdempotencyStorePort idempotencyStore;
     private final Clock clock;
 
     public OutboxPublisher(OutboxPort outbox, WebhookQueuePort queue, Clock clock) {
-        this(outbox, queue, new SimpleMeterRegistry(), clock);
+        this(outbox, queue, null, new SimpleMeterRegistry(), clock);
     }
 
     public OutboxPublisher(OutboxPort outbox, WebhookQueuePort queue, MeterRegistry meterRegistry, Clock clock) {
+        this(outbox, queue, null, meterRegistry, clock);
+    }
+
+    public OutboxPublisher(
+            OutboxPort outbox,
+            WebhookQueuePort queue,
+            IdempotencyStorePort idempotencyStore,
+            MeterRegistry meterRegistry,
+            Clock clock) {
         this.outbox = Objects.requireNonNull(outbox);
         this.queue = Objects.requireNonNull(queue);
+        this.idempotencyStore = idempotencyStore;
         this.clock = Objects.requireNonNull(clock);
         Objects.requireNonNull(meterRegistry);
         Gauge.builder("webhook.outbox.pending", outbox, o -> o.countByStatus("PENDING"))
@@ -77,5 +90,14 @@ public class OutboxPublisher {
             }
         }
         return published;
+    }
+
+    @Scheduled(fixedDelayString = "${webhook.outbox.cleanup-interval-ms:3600000}")
+    public void purgeStaleRecords() {
+        int purgedOutbox = outbox.purgeSentOlderThan(clock.instant().minus(SENT_OUTBOX_RETENTION));
+        int purgedIdempotency = idempotencyStore != null ? idempotencyStore.purgeExpired() : 0;
+        if (purgedOutbox > 0 || purgedIdempotency > 0) {
+            log.info("Purged {} sent outbox rows and {} expired idempotency rows", purgedOutbox, purgedIdempotency);
+        }
     }
 }

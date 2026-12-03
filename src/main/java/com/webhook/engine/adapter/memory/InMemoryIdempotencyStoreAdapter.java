@@ -72,6 +72,14 @@ public class InMemoryIdempotencyStoreAdapter implements IdempotencyStorePort {
         return result[0];
     }
 
+    @Override
+    public int purgeExpired() {
+        Instant now = clock.instant();
+        int before = entries.size();
+        entries.entrySet().removeIf(e -> !e.getValue().expiresAt().isAfter(now));
+        return Math.max(0, before - entries.size());
+    }
+
     public int size() {
         return entries.size();
     }

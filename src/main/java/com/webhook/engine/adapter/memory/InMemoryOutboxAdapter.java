@@ -216,6 +216,13 @@ public class InMemoryOutboxAdapter implements OutboxPort {
                 .orElse(false);
     }
 
+    @Override
+    public synchronized int purgeSentOlderThan(Instant cutoff) {
+        int before = store.size();
+        store.entrySet().removeIf(e -> e.getValue().sent && !e.getValue().dead && e.getValue().availableAt.isBefore(cutoff));
+        return Math.max(0, before - store.size());
+    }
+
     public synchronized int pendingCount() {
         return (int) store.values().stream().filter(e -> !e.sent).count();
     }

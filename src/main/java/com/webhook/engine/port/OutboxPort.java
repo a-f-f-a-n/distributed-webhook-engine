@@ -74,4 +74,8 @@ public interface OutboxPort {
     default long countByStatus(String status, String tenantId) {
         return 0L;
     }
+
+    default int purgeSentOlderThan(Instant cutoff) {
+        return 0;
+    }
 }

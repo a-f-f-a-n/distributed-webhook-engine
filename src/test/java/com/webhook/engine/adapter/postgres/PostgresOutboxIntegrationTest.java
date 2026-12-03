@@ -169,5 +169,15 @@ class PostgresOutboxIntegrationTest {
         }
         assertEquals(DeliveryStatus.PENDING, txAdapter.findEventById("pg-evt-tx-attempt").orElseThrow().status());
         assertTrue(txAdapter.findAttemptsByEventId("pg-evt-tx-attempt").isEmpty());
+
+        // Tenant-scoped DLQ query & retention pruning
+        WebhookEvent deadEvt = saved.withDeadLetter(1, "HTTP 500");
+        assertTrue(txAdapter.transitionEventState(saved, deadEvt));
+        assertEquals(1, txAdapter.findDeadLettersForTenant("tenant-rb", null, 100).size());
+        assertTrue(txAdapter.findDeadLettersForTenant("tenant-other", null, 100).isEmpty());
+
+        clock.advance(Duration.ofHours(25));
+        assertTrue(txAdapter.purgeSentOlderThan(clock.instant().minus(Duration.ofHours(24))) >= 1);
+        assertTrue(txAdapter.purgeExpired() >= 1);
     }
 }

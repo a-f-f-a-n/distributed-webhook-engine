@@ -93,6 +93,14 @@ public interface WebhookRepositoryPort {
 
     List<WebhookEvent> findEventsByStatus(DeliveryStatus status);
 
+    default List<WebhookEvent> findDeadLettersForTenant(String tenantId, String endpointIdFilter, int limit) {
+        return findEventsByStatus(DeliveryStatus.DEAD_LETTER).stream()
+                .filter(e -> endpointIdFilter == null || endpointIdFilter.isBlank() || endpointIdFilter.equals(e.endpointId()))
+                .filter(e -> tenantId == null || findEndpointById(e.endpointId()).map(ep -> tenantId.equals(ep.tenantId())).orElse(false))
+                .limit(limit)
+                .toList();
+    }
+
     void recordAttempt(DeliveryAttempt attempt);
 
     List<DeliveryAttempt> findAttemptsByEventId(String eventId);

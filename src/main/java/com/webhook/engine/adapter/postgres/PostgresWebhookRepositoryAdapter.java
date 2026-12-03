@@ -122,7 +122,11 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
             }
         }
         saveEvent(event);
-        append(Destination.MAIN, 0, event);
+        if (outbox != null && outbox != this) {
+            outbox.append(Destination.MAIN, 0, event);
+        } else {
+            append(Destination.MAIN, 0, event);
+        }
         return AcquireResult.acquired();
     }
 
@@ -191,7 +195,11 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
         if (attempt != null) {
             recordAttempt(attempt);
         }
-        append(destination, delaySeconds, next);
+        if (outbox != null && outbox != this) {
+            outbox.append(destination, delaySeconds, next);
+        } else {
+            append(destination, delaySeconds, next);
+        }
         return true;
     }
 
@@ -245,6 +253,30 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
                 eventMapper(),
                 status.name()
         );
+    }
+
+    @Override
+    public List<WebhookEvent> findDeadLettersForTenant(String tenantId, String endpointIdFilter, int limit) {
+        StringBuilder sql = new StringBuilder("""
+                SELECT e.event_id, e.endpoint_id, e.event_type, e.payload, e.headers_json,
+                       e.attempt_count, e.replay_generation, e.version, e.status,
+                       e.created_at, e.generation_started_at, e.next_attempt_at, e.last_error
+                FROM webhook_events e
+                JOIN webhook_endpoints ep ON e.endpoint_id = ep.id
+                WHERE e.status = 'DEAD_LETTER'
+                """);
+        List<Object> params = new java.util.ArrayList<>();
+        if (tenantId != null && !tenantId.isBlank()) {
+            sql.append(" AND ep.tenant_id = ?");
+            params.add(tenantId);
+        }
+        if (endpointIdFilter != null && !endpointIdFilter.isBlank()) {
+            sql.append(" AND e.endpoint_id = ?");
+            params.add(endpointIdFilter);
+        }
+        sql.append(" ORDER BY e.created_at ASC LIMIT ?");
+        params.add(limit);
+        return jdbc.query(sql.toString(), eventMapper(), params.toArray());
     }
 
     @Override
@@ -474,6 +506,22 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
                 tenantId
         );
         return count != null ? count : 0L;
+    }
+
+    @Override
+    public int purgeSentOlderThan(Instant cutoff) {
+        return jdbc.update(
+                "DELETE FROM webhook_outbox WHERE status = 'SENT' AND created_at < ?",
+                Timestamp.from(cutoff)
+        );
+    }
+
+    @Override
+    public int purgeExpired() {
+        return jdbc.update(
+                "DELETE FROM webhook_idempotency WHERE expires_at <= ?",
+                Timestamp.from(clock.instant())
+        );
     }
 
     private RowMapper<WebhookEndpoint> endpointMapper() {

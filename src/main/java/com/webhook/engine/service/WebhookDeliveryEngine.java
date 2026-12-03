@@ -189,19 +189,13 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         return replayDeadLettersForTenant(null, endpointIdFilter);
     }
 
+    private static final int MAX_DLQ_REPLAY_BATCH = 500;
+
     public int replayDeadLettersForTenant(String tenantId, String endpointIdFilter) {
-        List<WebhookEvent> deadLetters = repository.findEventsByStatus(DeliveryStatus.DEAD_LETTER);
+        List<WebhookEvent> deadLetters = repository.findDeadLettersForTenant(
+                tenantId, endpointIdFilter, MAX_DLQ_REPLAY_BATCH);
         int replayed = 0;
         for (WebhookEvent dead : deadLetters) {
-            if (endpointIdFilter != null && !endpointIdFilter.isBlank() && !endpointIdFilter.equals(dead.endpointId())) {
-                continue;
-            }
-            if (tenantId != null) {
-                WebhookEndpoint ep = resolveEndpoint(dead.endpointId()).orElse(null);
-                if (ep == null || !tenantId.equals(ep.tenantId())) {
-                    continue;
-                }
-            }
             WebhookEvent reset = dead.withReplay(clock.instant());
             if (repository.transitionAndOutbox(dead, reset, OutboxPort.Destination.MAIN, 0, outbox)) {
                 if (outbox == null) {

@@ -41,4 +41,8 @@ public interface IdempotencyStorePort {
             String eventId,
             Duration ttl
     );
+
+    default int purgeExpired() {
+        return 0;
+    }
 }

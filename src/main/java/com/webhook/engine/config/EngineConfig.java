@@ -230,9 +230,10 @@ public class EngineConfig {
     public OutboxPublisher outboxPublisher(
             OutboxPort outbox,
             WebhookQueuePort queue,
+            IdempotencyStorePort idempotencyStore,
             MeterRegistry meterRegistry,
             Clock clock) {
-        return new OutboxPublisher(outbox, queue, meterRegistry, clock);
+        return new OutboxPublisher(outbox, queue, idempotencyStore, meterRegistry, clock);
     }
 
     @Bean

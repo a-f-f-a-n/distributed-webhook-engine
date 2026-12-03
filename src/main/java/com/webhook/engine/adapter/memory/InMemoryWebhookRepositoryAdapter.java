@@ -62,6 +62,35 @@ public class InMemoryWebhookRepositoryAdapter implements WebhookRepositoryPort {
 
     @Override
     public boolean transitionEventState(WebhookEvent expectedCurrent, WebhookEvent next) {
+        return transitionInternal(expectedCurrent, next, null, null, 0, null);
+    }
+
+    @Override
+    public boolean transitionWithAttempt(
+            WebhookEvent expectedCurrent,
+            WebhookEvent next,
+            DeliveryAttempt attempt) {
+        return transitionInternal(expectedCurrent, next, attempt, null, 0, null);
+    }
+
+    @Override
+    public boolean transitionAndOutbox(
+            WebhookEvent expectedCurrent,
+            WebhookEvent next,
+            DeliveryAttempt attempt,
+            com.webhook.engine.port.OutboxPort.Destination destination,
+            int delaySeconds,
+            com.webhook.engine.port.OutboxPort outbox) {
+        return transitionInternal(expectedCurrent, next, attempt, destination, delaySeconds, outbox);
+    }
+
+    private boolean transitionInternal(
+            WebhookEvent expectedCurrent,
+            WebhookEvent next,
+            DeliveryAttempt attempt,
+            com.webhook.engine.port.OutboxPort.Destination destination,
+            int delaySeconds,
+            com.webhook.engine.port.OutboxPort outbox) {
         final boolean[] transitioned = {false};
         events.compute(expectedCurrent.eventId(), (id, current) -> {
             if (current == null) {
@@ -78,6 +107,12 @@ public class InMemoryWebhookRepositoryAdapter implements WebhookRepositoryPort {
                 return current;
             }
             deliveryLeases.remove(id);
+            if (attempt != null) {
+                recordAttempt(attempt);
+            }
+            if (outbox != null && destination != null) {
+                outbox.append(destination, delaySeconds, next);
+            }
             transitioned[0] = true;
             return next;
         });
