@@ -354,11 +354,10 @@ public class WebhookDeliveryEngine {
 
             if (success) {
                 WebhookEvent delivered = claimed.withDelivered();
-                if (!repository.transitionEventState(claimed, delivered)) {
+                if (!repository.transitionWithAttempt(claimed, delivered, attempt)) {
                     log.warn("Stale delivery lease for event {} (version {}); skipping delivered transition", claimed.eventId(), claimed.version());
                     return DeliveryResult.deferred("Delivery lease expired");
                 }
-                repository.recordAttempt(attempt);
                 successCounter.increment();
                 circuitBreaker.recordSuccess(endpoint.id());
                 probeCompleted = true;
@@ -368,11 +367,10 @@ public class WebhookDeliveryEngine {
 
             if (!isRetryableStatus(response.statusCode())) {
                 WebhookEvent dead = claimed.withDeadLetter(nextAttemptNumber, "Permanent failure: " + error);
-                if (!transitionWithOutbox(claimed, dead, OutboxPort.Destination.DLQ, 0)) {
+                if (!transitionWithOutbox(claimed, dead, attempt, OutboxPort.Destination.DLQ, 0)) {
                     log.warn("Stale delivery lease for event {} (version {}); skipping permanent failure transition", claimed.eventId(), claimed.version());
                     return DeliveryResult.deferred("Delivery lease expired");
                 }
-                repository.recordAttempt(attempt);
                 failureCounter.increment();
                 dlqCounter.increment();
                 circuitBreaker.recordSuccess(endpoint.id());
@@ -411,12 +409,9 @@ public class WebhookDeliveryEngine {
         int nextAttemptCount = incrementAttempt ? event.attemptCount() + 1 : event.attemptCount();
         if (nextAttemptCount >= maxAttempts) {
             WebhookEvent dead = event.withDeadLetter(nextAttemptCount, error);
-            if (!transitionWithOutbox(event, dead, OutboxPort.Destination.DLQ, 0)) {
+            if (!transitionWithOutbox(event, dead, attempt, OutboxPort.Destination.DLQ, 0)) {
                 log.warn("Stale delivery lease for event {} (version {}); skipping DLQ transition", event.eventId(), event.version());
                 return DeliveryResult.deferred("Delivery lease expired");
-            }
-            if (attempt != null) {
-                repository.recordAttempt(attempt);
             }
             dlqCounter.increment();
             log.warn("Moved webhook event {} to DLQ after {} attempts: {}", event.eventId(), nextAttemptCount, error);
@@ -426,19 +421,25 @@ public class WebhookDeliveryEngine {
         Duration delay = backoff.nextDelay(nextAttemptCount - 1 < 0 ? 0 : nextAttemptCount - 1);
         Instant nextAttemptAt = clock.instant().plus(delay);
         WebhookEvent retryEvent = event.withRetry(nextAttemptCount, nextAttemptAt, error);
-        if (!transitionWithOutbox(event, retryEvent, OutboxPort.Destination.MAIN, (int) delay.toSeconds())) {
+        if (!transitionWithOutbox(event, retryEvent, attempt, OutboxPort.Destination.MAIN, (int) delay.toSeconds())) {
             log.warn("Stale delivery lease for event {} (version {}); skipping retry transition", event.eventId(), event.version());
             return DeliveryResult.deferred("Delivery lease expired");
-        }
-        if (attempt != null) {
-            repository.recordAttempt(attempt);
         }
         log.info("Scheduled retry {} for webhook event {} in {} ms: {}", nextAttemptCount, event.eventId(), delay.toMillis(), error);
         return DeliveryResult.retryScheduled(statusCode, error);
     }
 
     private boolean transitionWithOutbox(WebhookEvent current, WebhookEvent next, OutboxPort.Destination destination, int delaySeconds) {
-        if (!repository.transitionAndOutbox(current, next, destination, delaySeconds, outbox)) {
+        return transitionWithOutbox(current, next, null, destination, delaySeconds);
+    }
+
+    private boolean transitionWithOutbox(
+            WebhookEvent current,
+            WebhookEvent next,
+            DeliveryAttempt attempt,
+            OutboxPort.Destination destination,
+            int delaySeconds) {
+        if (!repository.transitionAndOutbox(current, next, attempt, destination, delaySeconds, outbox)) {
             return false;
         }
         if (outbox == null) {

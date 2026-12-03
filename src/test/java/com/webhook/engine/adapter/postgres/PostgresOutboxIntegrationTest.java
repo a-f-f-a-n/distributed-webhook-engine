@@ -149,5 +149,25 @@ class PostgresOutboxIntegrationTest {
         assertTrue(txAdapter.findEventById("pg-evt-rb").isEmpty());
         assertEquals(Outcome.ACQUIRED,
                 txAdapter.tryAcquire("tenant-rb", "rb-key", "fp-DIFFERENT", "pg-evt-rb-2", Duration.ofHours(1)).outcome());
+
+        // Atomic transition + attempt + outbox rollback
+        WebhookEvent saved = new WebhookEvent(
+                "pg-evt-tx-attempt", "pg-ep-rb", "order.created", "{}", Map.of(), 0,
+                DeliveryStatus.PENDING, clock.instant(), null, null
+        );
+        txAdapter.saveEvent(saved);
+        WebhookEvent retried = saved.withRetry(1, clock.instant().plusSeconds(10), "503");
+        var attempt = new com.webhook.engine.domain.DeliveryAttempt(
+                "pg-evt-tx-attempt", 0, 1, 503, false, "HTTP 503", Duration.ofMillis(12), clock.instant()
+        );
+        try {
+            txTemplate.executeWithoutResult(status -> {
+                txAdapter.transitionAndOutbox(saved, retried, attempt, Destination.MAIN, 10, txAdapter);
+                throw new RuntimeException("simulated failure after transitionWithAttempt");
+            });
+        } catch (RuntimeException ignored) {
+        }
+        assertEquals(DeliveryStatus.PENDING, txAdapter.findEventById("pg-evt-tx-attempt").orElseThrow().status());
+        assertTrue(txAdapter.findAttemptsByEventId("pg-evt-tx-attempt").isEmpty());
     }
 }

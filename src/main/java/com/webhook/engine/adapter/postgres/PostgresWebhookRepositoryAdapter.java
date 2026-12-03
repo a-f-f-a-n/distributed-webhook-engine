@@ -152,14 +152,44 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
 
     @Override
     @Transactional
+    public boolean transitionWithAttempt(
+            WebhookEvent expectedCurrent,
+            WebhookEvent next,
+            DeliveryAttempt attempt) {
+        if (!transitionEventState(expectedCurrent, next)) {
+            return false;
+        }
+        if (attempt != null) {
+            recordAttempt(attempt);
+        }
+        return true;
+    }
+
+    @Override
+    @Transactional
     public boolean transitionAndOutbox(
             WebhookEvent expectedCurrent,
             WebhookEvent next,
             Destination destination,
             int delaySeconds,
             OutboxPort outbox) {
+        return transitionAndOutbox(expectedCurrent, next, null, destination, delaySeconds, outbox);
+    }
+
+    @Override
+    @Transactional
+    public boolean transitionAndOutbox(
+            WebhookEvent expectedCurrent,
+            WebhookEvent next,
+            DeliveryAttempt attempt,
+            Destination destination,
+            int delaySeconds,
+            OutboxPort outbox) {
         if (!transitionEventState(expectedCurrent, next)) {
             return false;
+        }
+        if (attempt != null) {
+            recordAttempt(attempt);
         }
         append(destination, delaySeconds, next);
         return true;

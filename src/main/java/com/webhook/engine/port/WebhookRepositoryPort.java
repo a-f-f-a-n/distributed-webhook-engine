@@ -41,14 +41,40 @@ public interface WebhookRepositoryPort {
 
     boolean transitionEventState(WebhookEvent expectedCurrent, WebhookEvent next);
 
+    default boolean transitionWithAttempt(
+            WebhookEvent expectedCurrent,
+            WebhookEvent next,
+            DeliveryAttempt attempt) {
+        if (!transitionEventState(expectedCurrent, next)) {
+            return false;
+        }
+        if (attempt != null) {
+            recordAttempt(attempt);
+        }
+        return true;
+    }
+
     default boolean transitionAndOutbox(
             WebhookEvent expectedCurrent,
             WebhookEvent next,
             OutboxPort.Destination destination,
             int delaySeconds,
             OutboxPort outbox) {
+        return transitionAndOutbox(expectedCurrent, next, null, destination, delaySeconds, outbox);
+    }
+
+    default boolean transitionAndOutbox(
+            WebhookEvent expectedCurrent,
+            WebhookEvent next,
+            DeliveryAttempt attempt,
+            OutboxPort.Destination destination,
+            int delaySeconds,
+            OutboxPort outbox) {
         if (!transitionEventState(expectedCurrent, next)) {
             return false;
+        }
+        if (attempt != null) {
+            recordAttempt(attempt);
         }
         if (outbox != null) {
             outbox.append(destination, delaySeconds, next);
