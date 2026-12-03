@@ -2,48 +2,89 @@
 
 [![CI](https://github.com/a-f-f-a-n/distributed-webhook-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/a-f-f-a-n/distributed-webhook-engine/actions/workflows/ci.yml)
 
-A fault-tolerant, multi-tenant **Java 21 / Spring Boot 3.4** webhook delivery engine built for reliable **at-least-once** delivery with deferred queue acknowledgement, transactional outbox, tenant isolation, SSRF protection, and observability.
+A fault-tolerant, multi-tenant **Java 21 / Spring Boot 3.4** webhook delivery engine built for reliable **at-least-once** delivery. It pairs a PostgreSQL transactional outbox with SQS visibility-timeout recovery, delivery lease fencing, per-tenant fairness, SSRF protection, and Prometheus/Grafana observability.
 
-See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full system diagram, delivery guarantees, ADRs, and trade-offs.
+**Deep dives:** [Architecture & ADRs](./ARCHITECTURE.md) · [Measured `k6` Benchmarks](./BENCHMARKS.md)
 
 ---
 
-## Key Capabilities
+## How It Works
 
-- **Delivery Correctness**:
-  - Deferred queue acknowledgement (`QueueMessage` + `VisibilityTimeout` recovery) & malformed poison-pill isolation.
-  - PostgreSQL **Flyway** schema (`V1__init.sql`) + **Transactional Outbox** (`FOR UPDATE SKIP LOCKED`) with exponential retry backoff.
-  - Optimistic state-machine versioning (`version` + terminal-state guard) & `replayGeneration` tracking across DLQ replays.
-  - Tenant-scoped, SHA-256 request-fingerprinted `Idempotency-Key` (`202` replay on identical payload, `409 Conflict` on mismatch).
-- **Resilience & Concurrency**:
-  - Bounded Java 21 **Virtual-Thread** worker pool (`Semaphore(32)`) + **Deficit Round Robin** fair tenant scheduler.
-  - **Sliding-Window Ring Buffer** `CircuitBreaker` (`CLOSED -> OPEN -> HALF_OPEN`), per-endpoint `TokenBucketRateLimiter`, and full-jitter `ExponentialBackoffJitter`.
-  - Retryable (`0/408/429/5xx`) vs. permanent (`4xx`) HTTP classification.
-- **Security**:
-  - `X-Api-Key` constant-time authentication (`ApiKeyAuthFilter`) with server-derived `tenantId`, per-tenant API rate limiting, and cross-tenant ownership checks (`401`/`403`/`404`).
-  - **AES-256-GCM** secret encryption at rest (`SecretEncryptor`) & secret redaction in API responses (`EndpointResponse`).
-  - **SSRF Protection** (`UrlValidator` + Apache HttpClient 5 connect-time `DnsResolver` IP pinning + disabled redirects + 16 KB bounded response abort) & case-insensitive `X-Webhook-*` header protection.
-- **Observability & Tooling**:
-  - Micrometer + **Prometheus** (`http://localhost:8081/actuator/prometheus`), health/readiness probes (`http://localhost:8081/actuator/health`), provisioned **Grafana** dashboard, **OpenAPI / Swagger UI** (`/swagger-ui.html`), Docker Compose (LocalStack + PostgreSQL + Prometheus + Grafana), and `k6` load tests (measured results in [`BENCHMARKS.md`](BENCHMARKS.md)).
+```text
+Client ──► ApiKeyAuthFilter (X-Api-Key + tenant rate limit)
+             │
+             ▼
+       WebhookController ──► PostgreSQL Tx (Idempotency + Event + Outbox)
+                                    │
+                                    ▼
+                             OutboxPublisher (FOR UPDATE SKIP LOCKED + lease_token)
+                                    │
+                                    ▼
+                               AWS SQS Queue (30s VisibilityTimeout, deferred ack)
+                                    │
+                                    ▼
+       WebhookDeliveryEngine (Virtual Threads + DRR Fair Scheduler)
+         ├── Circuit Breaker (sliding window) + Per-Endpoint Token Bucket
+         ├── AES-256-GCM Secret Decrypt + HMAC-SHA256 Signing
+         └── Apache HttpClient 5 (connect-time DNS pinning, no redirects, 16 KB cap)
+```
+
+---
+
+## Key Features
+
+### Delivery Guarantees
+- **Transactional Outbox**: Persists idempotency keys, events, delivery attempts, and outbox rows atomically in PostgreSQL (`Flyway V1–V5`), published via `FOR UPDATE SKIP LOCKED` with `lease_token` fencing and scheduled retention pruning.
+- **Deferred Queue Ack & Lease Fencing**: Messages are deleted from SQS only after a durable outcome is persisted; monotonic `version` fencing prevents expired workers from overwriting newer state or recording duplicate attempts.
+- **Safe Retries & DLQ Replay**: Retries `5xx`, `408`, `429`, and network errors with full-jitter exponential backoff; sends permanent `4xx` errors straight to the DLQ and tracks `replayGeneration` across replays.
+- **Tenant-Scoped Idempotency**: SHA-256 request fingerprinting returns `202` on identical replays and `409 Conflict` on mismatched payloads.
+
+### Resilience & Concurrency
+- **Non-Blocking Virtual Threads**: Bounded concurrency (`Semaphore(32)`) on Java 21 virtual threads with a multi-threaded scheduling pool separating SQS polling, outbox publishing, and cleanup.
+- **Noisy-Neighbor Isolation**: Deficit Round Robin (DRR) scheduler + per-tenant API rate limits + per-endpoint token buckets + sliding-window circuit breakers (`CLOSED → OPEN → HALF_OPEN`).
+
+### Security
+- **Auth & Tenant Isolation**: Constant-time `X-Api-Key` verification, server-derived `tenantId`, strict ownership checks across every endpoint, and isolated Actuator endpoints on port `8081`.
+- **Secrets at Rest**: Signing secrets are encrypted with **AES-256-GCM** and redacted from API responses; the `prod` profile fails fast if default secrets are unchanged.
+- **SSRF Protection**: Blocks loopback, private, link-local, cloud metadata (`169.254.169.254`), reserved IPv4, and IPv6 transition ranges (IPv4-mapped, NAT64, 6to4, Teredo), enforced at connect time via Apache HttpClient 5 `DnsResolver` with redirects disabled and a 16 KB response abort cap.
+
+---
+
+## Measured Performance (`k6`)
+
+Tested on a 2 vCPU / 7.8 GiB RAM Linux host against PostgreSQL 16 + LocalStack 3.8 SQS (`30s` steady tenant at `25 req/s` alongside a noisy neighbor bursting to `150 req/s`):
+
+| Metric | Result |
+| :--- | :--- |
+| Total requests / Accepted dispatches | **3,840** (`127.1 req/s`) / **3,369** (`202 Accepted`) |
+| Steady tenant error rate under burst | **0.00%** (`0 / 751`) — isolated from noisy neighbor |
+| Ingress latency (`p95` / `p99`) | **81.99 ms** / **207.59 ms** |
+| Server errors (`5xx`) / Failed outbox rows | **0** / **0** (full outbox drain in `38s`) |
+
+See [`BENCHMARKS.md`](./BENCHMARKS.md) for the full methodology, hardware specs, and Prometheus metrics.
 
 ---
 
 ## Quickstart
 
 ### 1. Run Tests
+Runs unit tests plus PostgreSQL and LocalStack SQS/DynamoDB Testcontainers integration tests:
 ```bash
 mvn test
 ```
 
-### 2. Run Locally with Docker Compose (LocalStack + PostgreSQL + Prometheus + Grafana)
+### 2. Start Local Stack (PostgreSQL + LocalStack + Prometheus + Grafana)
 ```bash
 docker compose up -d
 mvn spring-boot:run -Dspring-boot.run.profiles=docker
 ```
-- **Swagger UI**: `http://localhost:8080/swagger-ui.html`
-- **Actuator / Prometheus Metrics**: `http://localhost:8081/actuator/prometheus`
-- **Prometheus**: `http://localhost:9090`
-- **Grafana**: `http://localhost:3000` (`admin` / `admin`, auto-provisioned `Distributed Webhook Engine` dashboard)
+
+| Service | URL | Notes |
+| :--- | :--- | :--- |
+| API & Swagger UI | `http://localhost:8080/swagger-ui.html` | Public API port |
+| Health & Prometheus Metrics | `http://localhost:8081/actuator/prometheus` | Isolated management port |
+| Prometheus | `http://localhost:9090` | Scrapes `:8081/actuator/prometheus` |
+| Grafana | `http://localhost:3000` | `admin` / `admin` · auto-provisioned **Distributed Webhook Engine** dashboard |
 
 ### 3. Run the End-to-End Demo
 ```bash
@@ -51,28 +92,56 @@ chmod +x scripts/demo.sh
 ./scripts/demo.sh
 ```
 
+Or send a single signed webhook manually:
+```bash
+# 1. Register an endpoint
+EP_ID=$(curl -sf -X POST http://localhost:8080/api/v1/endpoints \
+  -H "Content-Type: application/json" \
+  -H "X-Api-Key: dev-api-key" \
+  -d '{"targetUrl":"https://httpbin.org/post","signingSecret":"whsec_demo_secret_123","maxRequestsPerSecond":10,"burstCapacity":20}' \
+  | jq -r '.id')
+
+# 2. Dispatch an event
+curl -sf -X POST http://localhost:8080/api/v1/webhooks/dispatch \
+  -H "Content-Type: application/json" \
+  -H "X-Api-Key: dev-api-key" \
+  -H "Idempotency-Key: order-1001" \
+  -d "{\"endpointId\":\"$EP_ID\",\"eventType\":\"order.paid\",\"payload\":\"{\\\"amount\\\":4200}\"}" | jq .
+```
+
 ---
 
-## API Reference (Requires `X-Api-Key` Header)
+## API Reference
 
-Default dev keys in `application.yml`: `dev-api-key` (`tenant-default`) and `tenant-b-key` (`tenant-b`).
+All `/api/v1/*` endpoints require the `X-Api-Key` header.  
+Default dev keys: `dev-api-key` (`tenant-default`) and `tenant-b-key` (`tenant-b`).
 
+### Endpoints
 | Method | Path | Description |
 | :--- | :--- | :--- |
-| `POST` | `/api/v1/endpoints` | Register a webhook endpoint (SSRF-validated, secret encrypted & redacted) |
+| `POST` | `/api/v1/endpoints` | Register an endpoint (SSRF-validated, secret encrypted & redacted) |
 | `GET` | `/api/v1/endpoints/{id}` | Fetch endpoint metadata (owner tenant only) |
-| `PATCH` | `/api/v1/endpoints/{id}?enabled=false` | Enable or disable an endpoint (owner tenant only, invalidates cache) |
-| `POST` | `/api/v1/webhooks/dispatch` | Submit a webhook event (supports `Idempotency-Key` header) |
-| `GET` | `/api/v1/webhooks/{eventId}` | Inspect event delivery status (`PENDING`, `RETRY_SCHEDULED`, `DELIVERED`, `DEAD_LETTER`) |
+| `PATCH` | `/api/v1/endpoints/{id}?enabled=false` | Enable or disable an endpoint (invalidates cache) |
+
+### Webhooks & Delivery History
+| Method | Path | Description |
+| :--- | :--- | :--- |
+| `POST` | `/api/v1/webhooks/dispatch` | Queue a webhook event (supports `Idempotency-Key`, max 200 KiB UTF-8) |
+| `GET` | `/api/v1/webhooks/{eventId}` | Inspect event status (`PENDING`, `RETRY_SCHEDULED`, `DELIVERED`, `DEAD_LETTER`) |
 | `GET` | `/api/v1/webhooks/{eventId}/attempts` | List delivery attempts across replay generations |
-| `POST` | `/api/v1/dlq/replay` | Replay `DEAD_LETTER` events for the authenticated tenant |
-| `GET` | `/api/v1/outbox/stats` | Inspect `pending`/`failed`/`sent` outbox counts for the authenticated tenant |
-| `POST` | `/api/v1/outbox/replay` | Replay `FAILED` outbox entries for the authenticated tenant |
-| `GET` | `:8081/actuator/prometheus` | Prometheus scrape endpoint (isolated management port) |
+
+### Recovery & Observability
+| Method | Path | Description |
+| :--- | :--- | :--- |
+| `POST` | `/api/v1/dlq/replay` | Replay `DEAD_LETTER` events for the authenticated tenant (`?endpointId=` optional) |
+| `GET` | `/api/v1/outbox/stats` | View `pending`, `failed`, and `sent` outbox counts for the authenticated tenant |
+| `POST` | `/api/v1/outbox/replay` | Reset `FAILED` outbox entries to `PENDING` for the authenticated tenant |
+| `GET` | `:8081/actuator/health` | Liveness and readiness probes (isolated management port) |
+| `GET` | `:8081/actuator/prometheus` | Prometheus scrape endpoint (counters, histograms, in-flight & outbox gauges) |
 
 ---
 
 ## Known Limitations
 
-- **Process-Local Resilience State**: `DeficitRoundRobinScheduler`, `TokenBucketRateLimiter`, and `CircuitBreaker` are process-local (`ConcurrentHashMap`). Multi-instance deployments require consistent-hashed routing or Redis-backed coordination for global limits.
-- **DynamoDB Adapter**: Conditional `PutItem` enforces idempotency and optimistic state transitions, but unlike the PostgreSQL adapter, DynamoDB does not participate in a single cross-store transaction with SQS.
+- **Process-Local Resilience State**: `DeficitRoundRobinScheduler`, `TokenBucketRateLimiter`, and `CircuitBreaker` store state in-memory per JVM instance. Multi-instance deployments need consistent-hashed routing or Redis-backed coordination for global limits.
+- **DynamoDB Adapter**: Conditional writes enforce idempotency, delivery lease fencing, and optimistic state transitions, but unlike PostgreSQL, DynamoDB does not participate in a single cross-store transaction with SQS.
