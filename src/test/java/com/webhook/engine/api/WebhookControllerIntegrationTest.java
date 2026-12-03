@@ -16,6 +16,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -42,18 +43,25 @@ class WebhookControllerIntegrationTest {
     private ObjectMapper objectMapper;
 
     @Test
-    void createsEndpointAndDispatchesWebhook() throws Exception {
+    void createsEndpointDispatchesEnforcesAuthTenantIsolationAndSsrf() throws Exception {
         String createEndpointJson = """
                 {
-                  "tenantId": "tenant-integration",
                   "targetUrl": "https://example.com/webhook",
-                  "signingSecret": "whsec_integration",
+                  "signingSecret": "whsec_integration_secret",
                   "maxRequestsPerSecond": 10,
                   "burstCapacity": 20
                 }
                 """;
 
+        // Unauthenticated request -> 401
+        mockMvc.perform(post("/api/v1/endpoints")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(createEndpointJson))
+                .andExpect(status().isUnauthorized());
+
+        // Authenticated request -> 201 Created, signingSecret redacted
         MvcResult endpointResult = mockMvc.perform(post("/api/v1/endpoints")
+                        .header("X-Api-Key", "dev-api-key")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(createEndpointJson))
                 .andExpect(status().isCreated())
@@ -61,6 +69,43 @@ class WebhookControllerIntegrationTest {
 
         JsonNode endpointNode = objectMapper.readTree(endpointResult.getResponse().getContentAsString());
         String endpointId = endpointNode.get("id").asText();
+        assertEquals("tenant-default", endpointNode.get("tenantId").asText());
+        assertFalse(endpointNode.has("signingSecret"));
+
+        // Cross-tenant read -> 403 Forbidden
+        mockMvc.perform(get("/api/v1/endpoints/{endpointId}", endpointId)
+                        .header("X-Api-Key", "tenant-b-key"))
+                .andExpect(status().isForbidden());
+
+        // SSRF blocked -> 400 Bad Request
+        String ssrfJson = """
+                {
+                  "targetUrl": "http://169.254.169.254/latest/meta-data",
+                  "signingSecret": "whsec_integration_secret",
+                  "maxRequestsPerSecond": 10,
+                  "burstCapacity": 20
+                }
+                """;
+        mockMvc.perform(post("/api/v1/endpoints")
+                        .header("X-Api-Key", "dev-api-key")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(ssrfJson))
+                .andExpect(status().isBadRequest());
+
+        // Reserved X-Webhook-* header override -> 400 Bad Request
+        String reservedHeaderJson = """
+                {
+                  "endpointId": "%s",
+                  "eventType": "customer.updated",
+                  "payload": "{\\"ok\\":true}",
+                  "headers": {"x-webhook-signature": "forged"}
+                }
+                """.formatted(endpointId);
+        mockMvc.perform(post("/api/v1/webhooks/dispatch")
+                        .header("X-Api-Key", "dev-api-key")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(reservedHeaderJson))
+                .andExpect(status().isBadRequest());
 
         String dispatchJson = """
                 {
@@ -71,6 +116,7 @@ class WebhookControllerIntegrationTest {
                 """.formatted(endpointId);
 
         MvcResult dispatchResult = mockMvc.perform(post("/api/v1/webhooks/dispatch")
+                        .header("X-Api-Key", "dev-api-key")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(dispatchJson))
                 .andExpect(status().isAccepted())
@@ -80,11 +126,18 @@ class WebhookControllerIntegrationTest {
         String eventId = dispatchNode.get("eventId").asText();
         assertEquals("PENDING", dispatchNode.get("status").asText());
 
-        mockMvc.perform(get("/api/v1/webhooks/{eventId}", eventId))
+        mockMvc.perform(get("/api/v1/webhooks/{eventId}", eventId)
+                        .header("X-Api-Key", "dev-api-key"))
                 .andExpect(status().isOk());
+
+        // Cross-tenant event read -> 403 Forbidden
+        mockMvc.perform(get("/api/v1/webhooks/{eventId}", eventId)
+                        .header("X-Api-Key", "tenant-b-key"))
+                .andExpect(status().isForbidden());
 
         // Idempotency-Key: first request accepted (202)
         MvcResult firstIdem = mockMvc.perform(post("/api/v1/webhooks/dispatch")
+                        .header("X-Api-Key", "dev-api-key")
                         .header("Idempotency-Key", "req-idem-123")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(dispatchJson))
@@ -94,6 +147,7 @@ class WebhookControllerIntegrationTest {
 
         // Same Idempotency-Key + same payload -> idempotent replay returning original eventId
         MvcResult replayIdem = mockMvc.perform(post("/api/v1/webhooks/dispatch")
+                        .header("X-Api-Key", "dev-api-key")
                         .header("Idempotency-Key", "req-idem-123")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(dispatchJson))
@@ -110,12 +164,14 @@ class WebhookControllerIntegrationTest {
                 }
                 """.formatted(endpointId);
         mockMvc.perform(post("/api/v1/webhooks/dispatch")
+                        .header("X-Api-Key", "dev-api-key")
                         .header("Idempotency-Key", "req-idem-123")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(conflictingJson))
                 .andExpect(status().isConflict());
 
-        mockMvc.perform(post("/api/v1/dlq/replay"))
+        mockMvc.perform(post("/api/v1/dlq/replay")
+                        .header("X-Api-Key", "dev-api-key"))
                 .andExpect(status().isOk());
     }
 }

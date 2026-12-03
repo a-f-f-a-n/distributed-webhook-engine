@@ -8,6 +8,7 @@ public class WebhookProperties {
     private Engine engine = new Engine();
     private Aws aws = new Aws();
     private Postgres postgres = new Postgres();
+    private Security security = new Security();
 
     public Engine getEngine() { return engine; }
     public void setEngine(Engine engine) { this.engine = engine; }
@@ -15,6 +16,8 @@ public class WebhookProperties {
     public void setAws(Aws aws) { this.aws = aws; }
     public Postgres getPostgres() { return postgres; }
     public void setPostgres(Postgres postgres) { this.postgres = postgres; }
+    public Security getSecurity() { return security; }
+    public void setSecurity(Security security) { this.security = security; }
 
     public static class Engine {
         private int maxAttempts = 5;
@@ -100,5 +103,26 @@ public class WebhookProperties {
 
         public boolean isEnabled() { return enabled; }
         public void setEnabled(boolean enabled) { this.enabled = enabled; }
+    }
+
+    public static class Security {
+        private boolean allowPrivateTargets = false;
+        private String encryptionKey = "dev-only-change-me-in-production";
+        private int apiRequestsPerSecond = 100;
+        private int apiBurstCapacity = 200;
+        private java.util.Map<String, String> apiKeys = new java.util.HashMap<>(
+                java.util.Map.of("dev-api-key", "tenant-default", "tenant-b-key", "tenant-b")
+        );
+
+        public boolean isAllowPrivateTargets() { return allowPrivateTargets; }
+        public void setAllowPrivateTargets(boolean allowPrivateTargets) { this.allowPrivateTargets = allowPrivateTargets; }
+        public String getEncryptionKey() { return encryptionKey; }
+        public void setEncryptionKey(String encryptionKey) { this.encryptionKey = encryptionKey; }
+        public int getApiRequestsPerSecond() { return apiRequestsPerSecond; }
+        public void setApiRequestsPerSecond(int apiRequestsPerSecond) { this.apiRequestsPerSecond = apiRequestsPerSecond; }
+        public int getApiBurstCapacity() { return apiBurstCapacity; }
+        public void setApiBurstCapacity(int apiBurstCapacity) { this.apiBurstCapacity = apiBurstCapacity; }
+        public java.util.Map<String, String> getApiKeys() { return apiKeys; }
+        public void setApiKeys(java.util.Map<String, String> apiKeys) { this.apiKeys = apiKeys; }
     }
 }

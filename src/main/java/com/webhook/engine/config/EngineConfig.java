@@ -10,7 +10,6 @@ import com.webhook.engine.adapter.memory.InMemoryWebhookQueueAdapter;
 import com.webhook.engine.adapter.memory.InMemoryWebhookRepositoryAdapter;
 import com.webhook.engine.adapter.postgres.PostgresWebhookRepositoryAdapter;
 import com.webhook.engine.adapter.sqs.SqsWebhookQueueAdapter;
-import com.webhook.engine.domain.WebhookEvent;
 import com.webhook.engine.port.IdempotencyStorePort;
 import com.webhook.engine.port.OutboxPort;
 import com.webhook.engine.port.WebhookHttpClientPort;
@@ -20,13 +19,17 @@ import com.webhook.engine.resilience.CircuitBreaker;
 import com.webhook.engine.resilience.DeficitRoundRobinScheduler;
 import com.webhook.engine.resilience.ExponentialBackoffJitter;
 import com.webhook.engine.resilience.TokenBucketRateLimiter;
+import com.webhook.engine.security.ApiKeyAuthFilter;
 import com.webhook.engine.security.HmacSigner;
+import com.webhook.engine.security.SecretEncryptor;
+import com.webhook.engine.security.UrlValidator;
 import com.webhook.engine.service.OutboxPublisher;
 import com.webhook.engine.service.WebhookDeliveryEngine;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -55,8 +58,35 @@ public class EngineConfig {
     }
 
     @Bean
+    public UrlValidator urlValidator(WebhookProperties props) {
+        return new UrlValidator(props.getSecurity().isAllowPrivateTargets());
+    }
+
+    @Bean
+    public SecretEncryptor secretEncryptor(WebhookProperties props) {
+        return new SecretEncryptor(props.getSecurity().getEncryptionKey());
+    }
+
+    @Bean
     public TokenBucketRateLimiter tokenBucketRateLimiter(Clock clock) {
         return new TokenBucketRateLimiter(clock);
+    }
+
+    @Bean
+    public FilterRegistrationBean<ApiKeyAuthFilter> apiKeyAuthFilter(
+            WebhookProperties props,
+            TokenBucketRateLimiter rateLimiter) {
+        var sec = props.getSecurity();
+        FilterRegistrationBean<ApiKeyAuthFilter> reg = new FilterRegistrationBean<>();
+        reg.setFilter(new ApiKeyAuthFilter(
+                sec.getApiKeys(),
+                rateLimiter,
+                sec.getApiRequestsPerSecond(),
+                sec.getApiBurstCapacity()
+        ));
+        reg.addUrlPatterns("/api/v1/*");
+        reg.setOrder(1);
+        return reg;
     }
 
     @Bean
@@ -82,11 +112,12 @@ public class EngineConfig {
 
     @Bean
     @ConditionalOnMissingBean(WebhookHttpClientPort.class)
-    public WebhookHttpClientPort webhookHttpClientPort(WebhookProperties props) {
+    public WebhookHttpClientPort webhookHttpClientPort(WebhookProperties props, UrlValidator urlValidator) {
         var e = props.getEngine();
         return new JavaHttpWebhookClientAdapter(
                 Duration.ofMillis(e.getHttpConnectTimeoutMs()),
-                Duration.ofMillis(e.getHttpRequestTimeoutMs())
+                Duration.ofMillis(e.getHttpRequestTimeoutMs()),
+                urlValidator
         );
     }
 
@@ -200,6 +231,7 @@ public class EngineConfig {
             ExponentialBackoffJitter backoff,
             IdempotencyStorePort idempotencyStore,
             OutboxPort outbox,
+            SecretEncryptor secretEncryptor,
             MeterRegistry meterRegistry,
             WebhookProperties props,
             Clock clock) {
@@ -214,6 +246,7 @@ public class EngineConfig {
                 new DeficitRoundRobinScheduler<WebhookQueuePort.QueueMessage>(),
                 idempotencyStore,
                 outbox,
+                secretEncryptor,
                 meterRegistry,
                 props.getEngine().getMaxAttempts(),
                 32,

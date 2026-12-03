@@ -60,6 +60,7 @@ public class WebhookDeliveryEngine {
     private final IdempotencyStorePort idempotencyStore;
     private final Semaphore inFlightSemaphore;
     private final OutboxPort outbox;
+    private final com.webhook.engine.security.SecretEncryptor secretEncryptor;
     private final int maxAttempts;
     private final Clock clock;
     private final java.util.concurrent.ConcurrentMap<String, CachedEndpoint> endpointCache =
@@ -86,7 +87,7 @@ public class WebhookDeliveryEngine {
             Clock clock) {
         this(repository, queue, httpClient, hmacSigner, rateLimiter, circuitBreaker, backoff,
                 new DeficitRoundRobinScheduler<>(), new InMemoryIdempotencyStoreAdapter(clock),
-                null, new SimpleMeterRegistry(), maxAttempts, DEFAULT_MAX_IN_FLIGHT, clock);
+                null, null, new SimpleMeterRegistry(), maxAttempts, DEFAULT_MAX_IN_FLIGHT, clock);
     }
 
     public WebhookDeliveryEngine(
@@ -103,7 +104,7 @@ public class WebhookDeliveryEngine {
             int maxAttempts,
             Clock clock) {
         this(repository, queue, httpClient, hmacSigner, rateLimiter, circuitBreaker, backoff,
-                scheduler, idempotencyStore, null, meterRegistry, maxAttempts, DEFAULT_MAX_IN_FLIGHT, clock);
+                scheduler, idempotencyStore, null, null, meterRegistry, maxAttempts, DEFAULT_MAX_IN_FLIGHT, clock);
     }
 
     public WebhookDeliveryEngine(
@@ -117,6 +118,7 @@ public class WebhookDeliveryEngine {
             DeficitRoundRobinScheduler<QueueMessage> scheduler,
             IdempotencyStorePort idempotencyStore,
             OutboxPort outbox,
+            com.webhook.engine.security.SecretEncryptor secretEncryptor,
             MeterRegistry meterRegistry,
             int maxAttempts,
             int maxInFlightDeliveries,
@@ -131,6 +133,7 @@ public class WebhookDeliveryEngine {
         this.scheduler = Objects.requireNonNull(scheduler);
         this.idempotencyStore = Objects.requireNonNull(idempotencyStore);
         this.outbox = outbox;
+        this.secretEncryptor = secretEncryptor;
         if (maxAttempts <= 0) {
             throw new IllegalArgumentException("maxAttempts must be > 0");
         }
@@ -174,11 +177,21 @@ public class WebhookDeliveryEngine {
     }
 
     public int replayDeadLetters(String endpointIdFilter) {
+        return replayDeadLettersForTenant(null, endpointIdFilter);
+    }
+
+    public int replayDeadLettersForTenant(String tenantId, String endpointIdFilter) {
         List<WebhookEvent> deadLetters = repository.findEventsByStatus(DeliveryStatus.DEAD_LETTER);
         int replayed = 0;
         for (WebhookEvent dead : deadLetters) {
             if (endpointIdFilter != null && !endpointIdFilter.isBlank() && !endpointIdFilter.equals(dead.endpointId())) {
                 continue;
+            }
+            if (tenantId != null) {
+                WebhookEndpoint ep = resolveEndpoint(dead.endpointId()).orElse(null);
+                if (ep == null || !tenantId.equals(ep.tenantId())) {
+                    continue;
+                }
             }
             WebhookEvent reset = dead.withReplay();
             repository.saveEvent(reset);
@@ -270,9 +283,17 @@ public class WebhookDeliveryEngine {
         }
 
         Instant now = clock.instant();
-        String signature = hmacSigner.sign(endpoint.signingSecret(), now, current.payload());
+        String plaintextSecret = secretEncryptor != null
+                ? secretEncryptor.decrypt(endpoint.signingSecret())
+                : endpoint.signingSecret();
+        String signature = hmacSigner.sign(plaintextSecret, now, current.payload());
 
-        Map<String, String> headers = new HashMap<>(current.headers());
+        Map<String, String> headers = new HashMap<>();
+        current.headers().forEach((k, v) -> {
+            if (k != null && !k.toLowerCase().startsWith("x-webhook-")) {
+                headers.put(k, v);
+            }
+        });
         headers.put(HEADER_SIGNATURE, signature);
         headers.put(HEADER_EVENT_ID, current.eventId());
         headers.put(HEADER_EVENT_TYPE, current.eventType());

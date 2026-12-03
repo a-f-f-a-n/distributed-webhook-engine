@@ -3,12 +3,17 @@ package com.webhook.engine.api;
 import com.webhook.engine.api.dto.CreateEndpointRequest;
 import com.webhook.engine.api.dto.DispatchWebhookRequest;
 import com.webhook.engine.api.dto.DispatchWebhookResponse;
+import com.webhook.engine.api.dto.EndpointResponse;
 import com.webhook.engine.domain.DeliveryAttempt;
 import com.webhook.engine.domain.DeliveryStatus;
 import com.webhook.engine.domain.WebhookEndpoint;
 import com.webhook.engine.domain.WebhookEvent;
 import com.webhook.engine.port.WebhookRepositoryPort;
+import com.webhook.engine.security.ApiKeyAuthFilter;
+import com.webhook.engine.security.SecretEncryptor;
+import com.webhook.engine.security.UrlValidator;
 import com.webhook.engine.service.WebhookDeliveryEngine;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -20,6 +25,7 @@ import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.time.Instant;
 import java.util.List;
@@ -32,39 +38,73 @@ public class WebhookController {
 
     private final WebhookRepositoryPort repository;
     private final WebhookDeliveryEngine deliveryEngine;
+    private final UrlValidator urlValidator;
+    private final SecretEncryptor secretEncryptor;
 
-    public WebhookController(WebhookRepositoryPort repository, WebhookDeliveryEngine deliveryEngine) {
+    public WebhookController(
+            WebhookRepositoryPort repository,
+            WebhookDeliveryEngine deliveryEngine,
+            UrlValidator urlValidator,
+            SecretEncryptor secretEncryptor) {
         this.repository = repository;
         this.deliveryEngine = deliveryEngine;
+        this.urlValidator = urlValidator;
+        this.secretEncryptor = secretEncryptor;
     }
 
     @PostMapping("/endpoints")
-    public ResponseEntity<WebhookEndpoint> createEndpoint(@Valid @RequestBody CreateEndpointRequest request) {
+    public ResponseEntity<EndpointResponse> createEndpoint(
+            @Valid @RequestBody CreateEndpointRequest request,
+            HttpServletRequest httpRequest) {
+        String tenantId = requireTenant(httpRequest);
+        urlValidator.validate(request.targetUrl());
+
         WebhookEndpoint endpoint = new WebhookEndpoint(
                 UUID.randomUUID().toString(),
-                request.tenantId(),
+                tenantId,
                 request.targetUrl(),
-                request.signingSecret(),
+                secretEncryptor.encrypt(request.signingSecret()),
                 true,
                 request.maxRequestsPerSecond(),
                 request.burstCapacity(),
                 Instant.now()
         );
         repository.saveEndpoint(endpoint);
-        return ResponseEntity.status(HttpStatus.CREATED).body(endpoint);
+        return ResponseEntity.status(HttpStatus.CREATED).body(EndpointResponse.from(endpoint));
     }
 
     @GetMapping("/endpoints/{endpointId}")
-    public ResponseEntity<WebhookEndpoint> getEndpoint(@PathVariable String endpointId) {
-        return repository.findEndpointById(endpointId)
-                .map(ResponseEntity::ok)
-                .orElseGet(() -> ResponseEntity.notFound().build());
+    public ResponseEntity<EndpointResponse> getEndpoint(
+            @PathVariable String endpointId,
+            HttpServletRequest httpRequest) {
+        String tenantId = requireTenant(httpRequest);
+        WebhookEndpoint endpoint = repository.findEndpointById(endpointId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Endpoint not found"));
+        if (!tenantId.equals(endpoint.tenantId())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Access denied");
+        }
+        return ResponseEntity.ok(EndpointResponse.from(endpoint));
     }
 
     @PostMapping("/webhooks/dispatch")
     public ResponseEntity<DispatchWebhookResponse> dispatch(
             @Valid @RequestBody DispatchWebhookRequest request,
-            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
+            HttpServletRequest httpRequest) {
+        String tenantId = requireTenant(httpRequest);
+        WebhookEndpoint endpoint = repository.findEndpointById(request.endpointId())
+                .orElseThrow(() -> new IllegalArgumentException("Unknown endpoint: " + request.endpointId()));
+        if (!tenantId.equals(endpoint.tenantId())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Access denied");
+        }
+        if (request.headers() != null) {
+            for (String key : request.headers().keySet()) {
+                if (key != null && key.toLowerCase().startsWith("x-webhook-")) {
+                    throw new IllegalArgumentException("Reserved header prefix X-Webhook- is not allowed");
+                }
+            }
+        }
+
         WebhookEvent event = new WebhookEvent(
                 UUID.randomUUID().toString(),
                 request.endpointId(),
@@ -82,21 +122,56 @@ public class WebhookController {
     }
 
     @GetMapping("/webhooks/{eventId}")
-    public ResponseEntity<WebhookEvent> getEvent(@PathVariable String eventId) {
-        return repository.findEventById(eventId)
-                .map(ResponseEntity::ok)
-                .orElseGet(() -> ResponseEntity.notFound().build());
+    public ResponseEntity<WebhookEvent> getEvent(
+            @PathVariable String eventId,
+            HttpServletRequest httpRequest) {
+        String tenantId = requireTenant(httpRequest);
+        WebhookEvent event = repository.findEventById(eventId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Event not found"));
+        enforceEventOwnership(tenantId, event);
+        return ResponseEntity.ok(event);
     }
 
     @GetMapping("/webhooks/{eventId}/attempts")
-    public List<DeliveryAttempt> getAttempts(@PathVariable String eventId) {
+    public List<DeliveryAttempt> getAttempts(
+            @PathVariable String eventId,
+            HttpServletRequest httpRequest) {
+        String tenantId = requireTenant(httpRequest);
+        WebhookEvent event = repository.findEventById(eventId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Event not found"));
+        enforceEventOwnership(tenantId, event);
         return repository.findAttemptsByEventId(eventId);
     }
 
     @PostMapping("/dlq/replay")
     public ResponseEntity<Map<String, Integer>> replayDeadLetters(
-            @RequestParam(value = "endpointId", required = false) String endpointId) {
-        int replayed = deliveryEngine.replayDeadLetters(endpointId);
+            @RequestParam(value = "endpointId", required = false) String endpointId,
+            HttpServletRequest httpRequest) {
+        String tenantId = requireTenant(httpRequest);
+        if (endpointId != null && !endpointId.isBlank()) {
+            WebhookEndpoint endpoint = repository.findEndpointById(endpointId)
+                    .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Endpoint not found"));
+            if (!tenantId.equals(endpoint.tenantId())) {
+                throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Access denied");
+            }
+        }
+        int replayed = deliveryEngine.replayDeadLettersForTenant(tenantId, endpointId);
         return ResponseEntity.ok(Map.of("replayedCount", replayed));
+    }
+
+    private String requireTenant(HttpServletRequest request) {
+        Object attr = request.getAttribute(ApiKeyAuthFilter.ATTR_TENANT_ID);
+        if (attr instanceof String tenantId && !tenantId.isBlank()) {
+            return tenantId;
+        }
+        throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Authentication required");
+    }
+
+    private void enforceEventOwnership(String tenantId, WebhookEvent event) {
+        WebhookEndpoint endpoint = repository.findEndpointById(event.endpointId())
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Endpoint not found"));
+        if (!tenantId.equals(endpoint.tenantId())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Access denied");
+        }
     }
 }

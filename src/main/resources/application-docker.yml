@@ -17,3 +17,5 @@ webhook:
       dlq-url: http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/webhooks-dlq
   postgres:
     enabled: true
+  security:
+    allow-private-targets: true
