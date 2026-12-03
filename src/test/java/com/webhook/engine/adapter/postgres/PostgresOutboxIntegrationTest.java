@@ -1,0 +1,99 @@
+package com.webhook.engine.adapter.postgres;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.webhook.engine.domain.DeliveryStatus;
+import com.webhook.engine.domain.WebhookEndpoint;
+import com.webhook.engine.domain.WebhookEvent;
+import com.webhook.engine.port.IdempotencyStorePort.Outcome;
+import com.webhook.engine.port.OutboxPort.Destination;
+import com.webhook.engine.support.MutableClock;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+@Testcontainers(disabledWithoutDocker = true)
+class PostgresOutboxIntegrationTest {
+
+    @Container
+    static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine")
+            .withDatabaseName("webhook_engine")
+            .withUsername("webhook")
+            .withPassword("webhook");
+
+    private static PostgresWebhookRepositoryAdapter adapter;
+    private static MutableClock clock;
+
+    @BeforeAll
+    static void initDatabase() {
+        DriverManagerDataSource ds = new DriverManagerDataSource(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+        Flyway.configure().dataSource(ds).locations("classpath:db/migration").load().migrate();
+
+        clock = new MutableClock(Instant.parse("2026-12-03T12:00:00Z"));
+        adapter = new PostgresWebhookRepositoryAdapter(new JdbcTemplate(ds), new ObjectMapper(), clock);
+    }
+
+    @Test
+    void enforcesOptimisticStateTransitionsIdempotencyAndOutboxSkipLocked() {
+        WebhookEndpoint ep = new WebhookEndpoint(
+                "pg-ep-1", "tenant-pg", "https://example.com/pg", "enc:v1:secret",
+                true, 10, 20, clock.instant()
+        );
+        adapter.saveEndpoint(ep);
+
+        // Tenant-scoped idempotency: ACQUIRED -> REPLAY -> CONFLICT
+        var first = adapter.tryAcquire("tenant-pg", "pg-key-1", "fp-a", "pg-evt-1", Duration.ofHours(1));
+        assertEquals(Outcome.ACQUIRED, first.outcome());
+
+        var replay = adapter.tryAcquire("tenant-pg", "pg-key-1", "fp-a", "pg-evt-other", Duration.ofHours(1));
+        assertEquals(Outcome.REPLAY, replay.outcome());
+        assertEquals("pg-evt-1", replay.existingEventId());
+
+        var conflict = adapter.tryAcquire("tenant-pg", "pg-key-1", "fp-DIFFERENT", "pg-evt-other", Duration.ofHours(1));
+        assertEquals(Outcome.CONFLICT, conflict.outcome());
+
+        // Event state machine: PENDING -> DELIVERED succeeds, stale transition fails
+        WebhookEvent pending = new WebhookEvent(
+                "pg-evt-1", "pg-ep-1", "order.created", "{}", Map.of(), 0,
+                DeliveryStatus.PENDING, clock.instant(), null, null
+        );
+        adapter.saveEvent(pending);
+
+        WebhookEvent delivered = pending.withDelivered();
+        assertTrue(adapter.transitionEventState(pending, delivered));
+        assertFalse(adapter.transitionEventState(pending, pending.withRetry(1, clock.instant(), "stale")));
+        assertEquals(DeliveryStatus.DELIVERED, adapter.findEventById("pg-evt-1").orElseThrow().status());
+
+        // Outbox SKIP LOCKED claim, failure backoff, and markSent
+        adapter.append(Destination.MAIN, 0, pending);
+        var claimed = adapter.claimBatch(10, Duration.ofSeconds(30));
+        assertEquals(1, claimed.size());
+
+        // Already leased -> second immediate claim returns empty
+        assertTrue(adapter.claimBatch(10, Duration.ofSeconds(30)).isEmpty());
+
+        // Mark failed -> available after 5s backoff
+        adapter.markFailed(claimed.getFirst().id(), clock.instant().plusSeconds(5));
+        assertTrue(adapter.claimBatch(10, Duration.ofSeconds(30)).isEmpty());
+
+        clock.advance(Duration.ofSeconds(6));
+        var reclaimed = adapter.claimBatch(10, Duration.ofSeconds(30));
+        assertEquals(1, reclaimed.size());
+        adapter.markSent(reclaimed.getFirst().id());
+        assertTrue(adapter.claimBatch(10, Duration.ofSeconds(30)).isEmpty());
+    }
+}

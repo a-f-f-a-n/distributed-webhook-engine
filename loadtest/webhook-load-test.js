@@ -37,6 +37,8 @@ export const options = {
   },
 };
 
+const API_KEY = __ENV.API_KEY || 'dev-api-key';
+
 export function setup() {
   const steadyRes = http.post(
     `${BASE_URL}/api/v1/endpoints`,
@@ -47,7 +49,7 @@ export function setup() {
       maxRequestsPerSecond: 50,
       burstCapacity: 100,
     }),
-    { headers: { 'Content-Type': 'application/json' } }
+    { headers: { 'Content-Type': 'application/json', 'X-Api-Key': API_KEY } }
   );
 
   const burstRes = http.post(
@@ -59,7 +61,7 @@ export function setup() {
       maxRequestsPerSecond: 20,
       burstCapacity: 40,
     }),
-    { headers: { 'Content-Type': 'application/json' } }
+    { headers: { 'Content-Type': 'application/json', 'X-Api-Key': API_KEY } }
   );
 
   return {
@@ -80,6 +82,7 @@ function sendEvent(endpointId, eventType) {
     {
       headers: {
         'Content-Type': 'application/json',
+        'X-Api-Key': API_KEY,
         'Idempotency-Key': idemKey,
       },
     }
