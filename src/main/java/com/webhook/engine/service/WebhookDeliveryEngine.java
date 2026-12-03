@@ -160,19 +160,20 @@ public class WebhookDeliveryEngine {
     public WebhookEvent submit(WebhookEvent event, String idempotencyKey) {
         WebhookEndpoint endpoint = resolveEndpoint(event.endpointId())
                 .orElseThrow(() -> new IllegalArgumentException("Unknown endpoint: " + event.endpointId()));
-        if (idempotencyKey != null && !idempotencyKey.isBlank()) {
-            String fingerprint = computeFingerprint(event.endpointId(), event.eventType(), event.payload());
-            IdempotencyStorePort.AcquireResult result = idempotencyStore.tryAcquire(
-                    endpoint.tenantId(), idempotencyKey, fingerprint, event.eventId(), IDEMPOTENCY_TTL);
-            if (result.outcome() == IdempotencyStorePort.Outcome.CONFLICT) {
-                throw new DuplicateEventException(idempotencyKey);
-            }
-            if (result.outcome() == IdempotencyStorePort.Outcome.REPLAY) {
-                return repository.findEventById(result.existingEventId()).orElse(event);
-            }
+        String fingerprint = (idempotencyKey != null && !idempotencyKey.isBlank())
+                ? computeFingerprint(event.endpointId(), event.eventType(), event.payload())
+                : "";
+        IdempotencyStorePort.AcquireResult result = repository.ingestAtomically(
+                event, endpoint.tenantId(), idempotencyKey, fingerprint, IDEMPOTENCY_TTL, idempotencyStore, outbox);
+        if (result.outcome() == IdempotencyStorePort.Outcome.CONFLICT) {
+            throw new DuplicateEventException(idempotencyKey);
         }
-        repository.saveEvent(event);
-        publishToQueueOrOutbox(OutboxPort.Destination.MAIN, 0, event);
+        if (result.outcome() == IdempotencyStorePort.Outcome.REPLAY) {
+            return repository.findEventById(result.existingEventId()).orElse(event);
+        }
+        if (outbox == null) {
+            queue.enqueue(event);
+        }
         return event;
     }
 

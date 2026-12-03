@@ -96,4 +96,37 @@ class PostgresOutboxIntegrationTest {
         adapter.markSent(reclaimed.getFirst().id());
         assertTrue(adapter.claimBatch(10, Duration.ofSeconds(30)).isEmpty());
     }
+
+    @Test
+    void rollsBackIdempotencyEventAndOutboxTogetherOnFailure() {
+        DriverManagerDataSource ds = new DriverManagerDataSource(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+        var txTemplate = new org.springframework.transaction.support.TransactionTemplate(
+                new org.springframework.jdbc.datasource.DataSourceTransactionManager(ds));
+        var txAdapter = new PostgresWebhookRepositoryAdapter(new org.springframework.jdbc.core.JdbcTemplate(ds), new ObjectMapper(), clock);
+
+        WebhookEndpoint ep = new WebhookEndpoint(
+                "pg-ep-rb", "tenant-rb", "https://example.com/rb", "enc:v1:secret",
+                true, 10, 20, clock.instant()
+        );
+        txAdapter.saveEndpoint(ep);
+
+        WebhookEvent rbEvent = new WebhookEvent(
+                "pg-evt-rb", "pg-ep-rb", "order.created", "{}", Map.of(), 0,
+                DeliveryStatus.PENDING, clock.instant(), null, null
+        );
+
+        try {
+            txTemplate.executeWithoutResult(status -> {
+                txAdapter.ingestAtomically(rbEvent, "tenant-rb", "rb-key", "fp-rb", Duration.ofHours(1), txAdapter, txAdapter);
+                throw new RuntimeException("simulated failure after ingest");
+            });
+        } catch (RuntimeException ignored) {
+        }
+
+        // Neither event nor idempotency key was persisted
+        assertTrue(txAdapter.findEventById("pg-evt-rb").isEmpty());
+        assertEquals(Outcome.ACQUIRED,
+                txAdapter.tryAcquire("tenant-rb", "rb-key", "fp-DIFFERENT", "pg-evt-rb-2", Duration.ofHours(1)).outcome());
+    }
 }

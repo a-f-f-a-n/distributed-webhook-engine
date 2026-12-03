@@ -104,6 +104,27 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
     }
 
     @Override
+    @Transactional
+    public AcquireResult ingestAtomically(
+            WebhookEvent event,
+            String tenantId,
+            String idempotencyKey,
+            String requestFingerprint,
+            Duration idempotencyTtl,
+            IdempotencyStorePort idempotencyStore,
+            OutboxPort outbox) {
+        if (idempotencyKey != null && !idempotencyKey.isBlank()) {
+            AcquireResult res = tryAcquire(tenantId, idempotencyKey, requestFingerprint, event.eventId(), idempotencyTtl);
+            if (res.outcome() != Outcome.ACQUIRED) {
+                return res;
+            }
+        }
+        saveEvent(event);
+        append(Destination.MAIN, 0, event);
+        return AcquireResult.acquired();
+    }
+
+    @Override
     public boolean transitionEventState(WebhookEvent expectedCurrent, WebhookEvent next) {
         int updated = jdbc.update("""
                 UPDATE webhook_events
