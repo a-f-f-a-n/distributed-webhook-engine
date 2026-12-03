@@ -76,4 +76,29 @@ class JavaHttpWebhookClientAdapterTest {
         assertEquals(0, blocked.statusCode());
         assertTrue(blocked.errorMessage().contains("Blocked URL"));
     }
+
+    @Test
+    void blocksDnsRebindingAtConnectTime() {
+        UrlValidator rebindingValidator = new UrlValidator(false) {
+            private int calls = 0;
+
+            @Override
+            public ValidatedTarget validateAndResolve(String rawUrl) {
+                return new ValidatedTarget(java.net.URI.create(rawUrl),
+                        java.net.InetAddress.getLoopbackAddress());
+            }
+
+            @Override
+            public java.net.InetAddress[] resolveAndValidateAll(String host) throws java.net.UnknownHostException {
+                calls++;
+                throw new IllegalArgumentException("Blocked destination IP address for host: " + host + " (call " + calls + ")");
+            }
+        };
+        JavaHttpWebhookClientAdapter client = new JavaHttpWebhookClientAdapter(
+                Duration.ofSeconds(2), Duration.ofSeconds(2), rebindingValidator);
+
+        HttpResponse blocked = client.post("https://rebind.example.com:" + port + "/ok", "{}", Map.of());
+        assertEquals(0, blocked.statusCode());
+        assertTrue(blocked.errorMessage().contains("Blocked destination IP address"));
+    }
 }

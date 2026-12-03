@@ -3,11 +3,21 @@ package com.webhook.engine.adapter.http;
 import com.webhook.engine.port.WebhookHttpClientPort;
 import com.webhook.engine.security.UrlValidator;
 import com.webhook.engine.security.UrlValidator.ValidatedTarget;
+import org.apache.hc.client5.http.DnsResolver;
+import org.apache.hc.client5.http.classic.methods.HttpPost;
+import org.apache.hc.client5.http.config.ConnectionConfig;
+import org.apache.hc.client5.http.config.RequestConfig;
+import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
+import org.apache.hc.client5.http.impl.classic.HttpClients;
+import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
+import org.apache.hc.core5.http.ContentType;
+import org.apache.hc.core5.http.io.entity.StringEntity;
+import org.apache.hc.core5.util.Timeout;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.security.Security;
 import java.time.Duration;
@@ -21,8 +31,7 @@ public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort {
         Security.setProperty("networkaddress.cache.ttl", "30");
     }
 
-    private final HttpClient httpClient;
-    private final Duration requestTimeout;
+    private final CloseableHttpClient httpClient;
     private final UrlValidator urlValidator;
 
     public JavaHttpWebhookClientAdapter(Duration connectTimeout, Duration requestTimeout) {
@@ -30,12 +39,40 @@ public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort {
     }
 
     public JavaHttpWebhookClientAdapter(Duration connectTimeout, Duration requestTimeout, UrlValidator urlValidator) {
-        this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(connectTimeout)
-                .followRedirects(HttpClient.Redirect.NEVER)
-                .build();
-        this.requestTimeout = requestTimeout;
         this.urlValidator = urlValidator;
+        DnsResolver pinningResolver = new DnsResolver() {
+            @Override
+            public InetAddress[] resolve(String host) throws UnknownHostException {
+                try {
+                    return urlValidator.resolveAndValidateAll(host);
+                } catch (IllegalArgumentException e) {
+                    throw new UnknownHostException(e.getMessage());
+                }
+            }
+
+            @Override
+            public String resolveCanonicalHostname(String host) throws UnknownHostException {
+                return resolve(host)[0].getCanonicalHostName();
+            }
+        };
+
+        var connManager = PoolingHttpClientConnectionManagerBuilder.create()
+                .setDnsResolver(pinningResolver)
+                .setDefaultConnectionConfig(ConnectionConfig.custom()
+                        .setConnectTimeout(Timeout.of(connectTimeout))
+                        .build())
+                .build();
+
+        RequestConfig requestConfig = RequestConfig.custom()
+                .setResponseTimeout(Timeout.of(requestTimeout))
+                .setRedirectsEnabled(false)
+                .build();
+
+        this.httpClient = HttpClients.custom()
+                .setConnectionManager(connManager)
+                .setDefaultRequestConfig(requestConfig)
+                .disableAutomaticRetries()
+                .build();
     }
 
     @Override
@@ -47,28 +84,25 @@ public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort {
             return new HttpResponse(0, null, "Blocked URL: " + e.getMessage());
         }
 
-        HttpRequest.Builder builder = HttpRequest.newBuilder()
-                .uri(target.uri())
-                .timeout(requestTimeout)
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(body));
+        HttpPost post = new HttpPost(target.uri());
+        post.setHeader("Content-Type", "application/json");
+        post.setEntity(new StringEntity(body, ContentType.APPLICATION_JSON));
 
         headers.forEach((k, v) -> {
             if (!"host".equalsIgnoreCase(k) && !"content-length".equalsIgnoreCase(k)) {
-                builder.header(k, v);
+                post.setHeader(k, v);
             }
         });
 
         try {
-            java.net.http.HttpResponse<InputStream> response =
-                    httpClient.send(builder.build(), java.net.http.HttpResponse.BodyHandlers.ofInputStream());
-            String boundedBody = readBounded(response.body());
-            return new HttpResponse(response.statusCode(), boundedBody, null);
+            return httpClient.execute(post, response -> {
+                String boundedBody = response.getEntity() != null
+                        ? readBounded(response.getEntity().getContent())
+                        : null;
+                return new HttpResponse(response.getCode(), boundedBody, null);
+            });
         } catch (IOException e) {
             return new HttpResponse(0, null, e.getMessage());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return new HttpResponse(0, null, "Interrupted: " + e.getMessage());
         }
     }
 

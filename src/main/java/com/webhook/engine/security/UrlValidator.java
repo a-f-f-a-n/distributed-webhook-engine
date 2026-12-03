@@ -50,21 +50,28 @@ public class UrlValidator {
         }
 
         try {
-            InetAddress[] addresses = InetAddress.getAllByName(host);
-            if (addresses.length == 0) {
-                throw new IllegalArgumentException("Unable to resolve host: " + host);
-            }
-            if (!allowPrivateTargets) {
-                for (InetAddress addr : addresses) {
-                    if (isBlockedAddress(addr)) {
-                        throw new IllegalArgumentException("Blocked destination IP address for host: " + host);
-                    }
-                }
-            }
+            InetAddress[] addresses = resolveAndValidateAll(host);
             return new ValidatedTarget(uri, addresses[0]);
         } catch (UnknownHostException e) {
             throw new IllegalArgumentException("Unable to resolve host: " + host, e);
+        } catch (IllegalArgumentException e) {
+            throw e;
         }
+    }
+
+    public InetAddress[] resolveAndValidateAll(String host) throws UnknownHostException {
+        InetAddress[] addresses = InetAddress.getAllByName(host);
+        if (addresses.length == 0) {
+            throw new UnknownHostException("Unable to resolve host: " + host);
+        }
+        if (!allowPrivateTargets) {
+            for (InetAddress addr : addresses) {
+                if (isBlockedAddress(addr)) {
+                    throw new IllegalArgumentException("Blocked destination IP address for host: " + host);
+                }
+            }
+        }
+        return addresses;
     }
 
     static boolean isBlockedAddress(InetAddress addr) {
