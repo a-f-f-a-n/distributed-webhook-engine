@@ -153,7 +153,17 @@ public class EngineConfig {
     }
 
     @Bean
+    @ConditionalOnProperty(prefix = "webhook.postgres", name = "enabled", havingValue = "true")
+    public PostgresWebhookRepositoryAdapter postgresWebhookRepositoryAdapter(
+            JdbcTemplate jdbcTemplate,
+            ObjectMapper objectMapper,
+            Clock clock) {
+        return new PostgresWebhookRepositoryAdapter(jdbcTemplate, objectMapper, clock);
+    }
+
+    @Bean
     @ConditionalOnProperty(prefix = "webhook.aws", name = "enabled", havingValue = "true")
+    @ConditionalOnMissingBean(IdempotencyStorePort.class)
     public IdempotencyStorePort dynamoDbIdempotencyStoreAdapter(
             DynamoDbClient dynamoDbClient,
             WebhookProperties props,
@@ -163,15 +173,6 @@ public class EngineConfig {
                 props.getAws().getDynamodb().getIdempotencyTable(),
                 clock
         );
-    }
-
-    @Bean
-    @ConditionalOnProperty(prefix = "webhook.postgres", name = "enabled", havingValue = "true")
-    public PostgresWebhookRepositoryAdapter postgresWebhookRepositoryAdapter(
-            JdbcTemplate jdbcTemplate,
-            ObjectMapper objectMapper,
-            Clock clock) {
-        return new PostgresWebhookRepositoryAdapter(jdbcTemplate, objectMapper, clock);
     }
 
     @Bean
