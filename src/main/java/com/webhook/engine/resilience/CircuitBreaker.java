@@ -8,7 +8,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 
 /**
- * Per-endpoint Circuit Breaker implementing CLOSED -> OPEN -> HALF_OPEN -> CLOSED transitions.
+ * Per-endpoint Circuit Breaker using a sliding-window ring buffer for failure-rate
+ * detection and implementing CLOSED -> OPEN -> HALF_OPEN -> CLOSED transitions.
  */
 public class CircuitBreaker {
 
@@ -18,7 +19,9 @@ public class CircuitBreaker {
         HALF_OPEN
     }
 
-    private final int failureThreshold;
+    private final int windowSize;
+    private final double failureRateThreshold;
+    private final int minimumCalls;
     private final Duration openDuration;
     private final int halfOpenSuccessThreshold;
     private final Clock clock;
@@ -29,8 +32,24 @@ public class CircuitBreaker {
     }
 
     public CircuitBreaker(int failureThreshold, Duration openDuration, int halfOpenSuccessThreshold, Clock clock) {
-        if (failureThreshold <= 0) {
-            throw new IllegalArgumentException("failureThreshold must be > 0");
+        this(failureThreshold, 1.0, failureThreshold, openDuration, halfOpenSuccessThreshold, clock);
+    }
+
+    public CircuitBreaker(
+            int windowSize,
+            double failureRateThreshold,
+            int minimumCalls,
+            Duration openDuration,
+            int halfOpenSuccessThreshold,
+            Clock clock) {
+        if (windowSize <= 0) {
+            throw new IllegalArgumentException("windowSize must be > 0");
+        }
+        if (failureRateThreshold <= 0.0 || failureRateThreshold > 1.0) {
+            throw new IllegalArgumentException("failureRateThreshold must be in (0.0, 1.0]");
+        }
+        if (minimumCalls <= 0 || minimumCalls > windowSize) {
+            throw new IllegalArgumentException("minimumCalls must be in [1, windowSize]");
         }
         Objects.requireNonNull(openDuration, "openDuration must not be null");
         if (openDuration.isNegative() || openDuration.isZero()) {
@@ -39,7 +58,9 @@ public class CircuitBreaker {
         if (halfOpenSuccessThreshold <= 0) {
             throw new IllegalArgumentException("halfOpenSuccessThreshold must be > 0");
         }
-        this.failureThreshold = failureThreshold;
+        this.windowSize = windowSize;
+        this.failureRateThreshold = failureRateThreshold;
+        this.minimumCalls = minimumCalls;
         this.openDuration = openDuration;
         this.halfOpenSuccessThreshold = halfOpenSuccessThreshold;
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
@@ -47,17 +68,20 @@ public class CircuitBreaker {
 
     public boolean allowRequest(String key) {
         Objects.requireNonNull(key, "key must not be null");
-        return circuits.computeIfAbsent(key, k -> new EndpointCircuit()).allow(clock.instant(), openDuration);
+        return circuits.computeIfAbsent(key, k -> new EndpointCircuit(windowSize))
+                .allow(clock.instant(), openDuration);
     }
 
     public void recordSuccess(String key) {
         Objects.requireNonNull(key, "key must not be null");
-        circuits.computeIfAbsent(key, k -> new EndpointCircuit()).onSuccess(halfOpenSuccessThreshold);
+        circuits.computeIfAbsent(key, k -> new EndpointCircuit(windowSize))
+                .onSuccess(halfOpenSuccessThreshold);
     }
 
     public void recordFailure(String key) {
         Objects.requireNonNull(key, "key must not be null");
-        circuits.computeIfAbsent(key, k -> new EndpointCircuit()).onFailure(failureThreshold, clock.instant());
+        circuits.computeIfAbsent(key, k -> new EndpointCircuit(windowSize))
+                .onFailure(minimumCalls, failureRateThreshold, clock.instant());
     }
 
     public State getState(String key) {
@@ -68,11 +92,20 @@ public class CircuitBreaker {
         return circuit.currentState(clock.instant(), openDuration);
     }
 
+    public double getFailureRate(String key) {
+        EndpointCircuit circuit = circuits.get(key);
+        return circuit == null ? 0.0 : circuit.failureRate();
+    }
+
     private static final class EndpointCircuit {
+        private final SlidingWindowRingBuffer window;
         private State state = State.CLOSED;
-        private int consecutiveFailures = 0;
         private int halfOpenSuccesses = 0;
         private Instant openedAt = null;
+
+        EndpointCircuit(int windowSize) {
+            this.window = new SlidingWindowRingBuffer(windowSize);
+        }
 
         synchronized boolean allow(Instant now, Duration openDuration) {
             if (state == State.OPEN) {
@@ -91,24 +124,24 @@ public class CircuitBreaker {
                 halfOpenSuccesses++;
                 if (halfOpenSuccesses >= halfOpenSuccessThreshold) {
                     state = State.CLOSED;
-                    consecutiveFailures = 0;
                     halfOpenSuccesses = 0;
                     openedAt = null;
+                    window.reset();
                 }
             } else {
-                consecutiveFailures = 0;
+                window.record(false);
             }
         }
 
-        synchronized void onFailure(int failureThreshold, Instant now) {
+        synchronized void onFailure(int minimumCalls, double failureRateThreshold, Instant now) {
             if (state == State.HALF_OPEN) {
                 state = State.OPEN;
                 openedAt = now;
                 halfOpenSuccesses = 0;
                 return;
             }
-            consecutiveFailures++;
-            if (consecutiveFailures >= failureThreshold) {
+            window.record(true);
+            if (window.count() >= minimumCalls && window.failureRate() >= failureRateThreshold) {
                 state = State.OPEN;
                 openedAt = now;
             }
@@ -120,6 +153,10 @@ public class CircuitBreaker {
                 halfOpenSuccesses = 0;
             }
             return state;
+        }
+
+        synchronized double failureRate() {
+            return window.failureRate();
         }
     }
 }

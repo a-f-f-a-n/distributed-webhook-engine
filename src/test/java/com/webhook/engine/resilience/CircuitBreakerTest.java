@@ -58,4 +58,21 @@ class CircuitBreakerTest {
         assertEquals(State.OPEN, cb.getState("ep-1"));
         assertFalse(cb.allowRequest("ep-1"));
     }
+
+    @Test
+    void tripsOnSlidingWindowFailureRateEvenWithInterleavedSuccesses() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-02T12:00:00Z"));
+        CircuitBreaker cb = new CircuitBreaker(5, 0.6, 5, Duration.ofSeconds(30), 1, clock);
+
+        // 3 failures + 2 successes = 60% failure rate over 5 calls (non-consecutive)
+        cb.recordFailure("ep-2");
+        cb.recordSuccess("ep-2");
+        cb.recordFailure("ep-2");
+        cb.recordSuccess("ep-2");
+        assertEquals(State.CLOSED, cb.getState("ep-2"));
+
+        cb.recordFailure("ep-2");
+        assertEquals(0.6, cb.getFailureRate("ep-2"), 1e-6);
+        assertEquals(State.OPEN, cb.getState("ep-2"));
+    }
 }
