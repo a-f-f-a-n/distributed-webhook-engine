@@ -48,6 +48,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
     private static final Duration IDEMPOTENCY_TTL = Duration.ofHours(24);
     private static final Duration ENDPOINT_CACHE_TTL = Duration.ofSeconds(30);
     private static final int DEFAULT_MAX_IN_FLIGHT = 32;
+    private static final int MAX_IN_FLIGHT_PER_ENDPOINT = 8;
     private static final int MAX_ENDPOINT_CACHE_SIZE = 10_000;
 
     private final WebhookRepositoryPort repository;
@@ -60,6 +61,8 @@ public class WebhookDeliveryEngine implements AutoCloseable {
     private final DeficitRoundRobinScheduler<QueueMessage> scheduler;
     private final IdempotencyStorePort idempotencyStore;
     private final Semaphore inFlightSemaphore;
+    private final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger> inFlightPerEndpoint =
+            new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.concurrent.ExecutorService deliveryExecutor =
             java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
     private final OutboxPort outbox;
@@ -306,6 +309,15 @@ public class WebhookDeliveryEngine implements AutoCloseable {
             return DeliveryResult.deferred("Not yet due for retry");
         }
 
+        java.util.concurrent.atomic.AtomicInteger endpointInFlight =
+                inFlightPerEndpoint.computeIfAbsent(current.endpointId(), k -> new java.util.concurrent.atomic.AtomicInteger(0));
+        if (endpointInFlight.incrementAndGet() > MAX_IN_FLIGHT_PER_ENDPOINT) {
+            endpointInFlight.decrementAndGet();
+            log.debug("Endpoint {} reached per-endpoint concurrency limit ({}); deferring event {}",
+                    current.endpointId(), MAX_IN_FLIGHT_PER_ENDPOINT, current.eventId());
+            return DeliveryResult.deferred("Endpoint concurrency limit reached");
+        }
+        try {
         WebhookEvent claimed = repository.tryClaimForDelivery(current, now, now.plus(deliveryLeaseDuration)).orElse(null);
         if (claimed == null) {
             log.debug("Event {} already claimed by another worker; leaving unacknowledged for recovery", current.eventId());
@@ -434,6 +446,9 @@ public class WebhookDeliveryEngine implements AutoCloseable {
             if (!probeCompleted) {
                 circuitBreaker.releaseProbe(endpoint.id());
             }
+        }
+        } finally {
+            endpointInFlight.decrementAndGet();
         }
     }
 

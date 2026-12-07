@@ -21,6 +21,11 @@ import java.nio.charset.StandardCharsets;
 import java.security.Security;
 import java.time.Duration;
 import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort, AutoCloseable {
 
@@ -34,6 +39,8 @@ public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort, Auto
 
     private final CloseableHttpClient httpClient;
     private final UrlValidator urlValidator;
+    private final Duration totalDeadline;
+    private final ScheduledExecutorService deadlineScheduler;
 
     public JavaHttpWebhookClientAdapter(Duration connectTimeout, Duration requestTimeout) {
         this(connectTimeout, requestTimeout, new UrlValidator(false));
@@ -41,6 +48,12 @@ public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort, Auto
 
     public JavaHttpWebhookClientAdapter(Duration connectTimeout, Duration requestTimeout, UrlValidator urlValidator) {
         this.urlValidator = urlValidator;
+        this.totalDeadline = connectTimeout.plus(requestTimeout).plusSeconds(1);
+        this.deadlineScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "webhook-http-deadline");
+            t.setDaemon(true);
+            return t;
+        });
         DnsResolver pinningResolver = new DnsResolver() {
             @Override
             public InetAddress[] resolve(String host) throws UnknownHostException {
@@ -98,21 +111,38 @@ public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort, Auto
             }
         });
 
+        AtomicBoolean deadlineExceeded = new AtomicBoolean(false);
+        ScheduledFuture<?> deadlineFuture = deadlineScheduler.schedule(() -> {
+            deadlineExceeded.set(true);
+            post.abort();
+        }, totalDeadline.toMillis(), TimeUnit.MILLISECONDS);
+
         try {
             return httpClient.execute(post, response -> {
+                int code = response.getCode();
+                if (code >= 200 && code < 300) {
+                    post.abort();
+                    return new HttpResponse(code, null, null);
+                }
                 String boundedBody = response.getEntity() != null
                         ? readBounded(response.getEntity().getContent(), post)
                         : null;
-                return new HttpResponse(response.getCode(), boundedBody, null);
+                return new HttpResponse(code, boundedBody, null);
             });
         } catch (IOException e) {
+            if (deadlineExceeded.get()) {
+                return new HttpResponse(0, null, "Request deadline exceeded after " + totalDeadline.toMillis() + "ms");
+            }
             return new HttpResponse(0, null, e.getMessage());
+        } finally {
+            deadlineFuture.cancel(false);
         }
     }
 
     @jakarta.annotation.PreDestroy
     @Override
     public void close() throws IOException {
+        deadlineScheduler.shutdownNow();
         httpClient.close();
     }
 

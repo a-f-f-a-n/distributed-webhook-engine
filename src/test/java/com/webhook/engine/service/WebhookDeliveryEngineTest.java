@@ -470,4 +470,66 @@ class WebhookDeliveryEngineTest {
         WebhookEvent replayed = repository.findEventById("evt-old").orElseThrow();
         assertTrue(engine.deliver(replayed).delivered());
     }
+
+    @Test
+    void capsInFlightDeliveriesPerEndpointSoSlowEndpointDoesNotStarveOthers() throws Exception {
+        WebhookEndpoint slowEp = new WebhookEndpoint(
+                "ep-slow", "tenant-slow", "https://slow.example.com/hook",
+                "whsec_slow", true, 100, 20, clock.instant());
+        WebhookEndpoint fastEp = new WebhookEndpoint(
+                "ep-fast", "tenant-fast", "https://fast.example.com/hook",
+                "whsec_fast", true, 100, 20, clock.instant());
+        repository.saveEndpoint(slowEp);
+        repository.saveEndpoint(fastEp);
+
+        java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(8);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        WebhookHttpClientPort client = (url, body, headers) -> {
+            if (url.contains("slow.example.com")) {
+                entered.countDown();
+                try {
+                    release.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return new HttpResponse(200, null, null);
+        };
+
+        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
+                repository, queue, client, signer, rateLimiter, circuitBreaker, backoff, 3, clock
+        );
+
+        java.util.List<Thread> workers = new java.util.ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+            WebhookEvent evt = new WebhookEvent(
+                    "evt-slow-" + i, "ep-slow", "ping", "{}", Map.of(), 0,
+                    DeliveryStatus.PENDING, clock.instant(), null, null);
+            repository.saveEvent(evt);
+            Thread t = Thread.ofVirtual().start(() -> engine.deliver(evt));
+            workers.add(t);
+        }
+
+        assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS));
+
+        WebhookEvent overflowEvt = new WebhookEvent(
+                "evt-slow-overflow", "ep-slow", "ping", "{}", Map.of(), 0,
+                DeliveryStatus.PENDING, clock.instant(), null, null);
+        repository.saveEvent(overflowEvt);
+        DeliveryResult deferred = engine.deliver(overflowEvt);
+        assertFalse(deferred.delivered());
+        assertFalse(deferred.shouldAcknowledge());
+        assertEquals("Endpoint concurrency limit reached", deferred.errorMessage());
+
+        WebhookEvent fastEvt = new WebhookEvent(
+                "evt-fast", "ep-fast", "ping", "{}", Map.of(), 0,
+                DeliveryStatus.PENDING, clock.instant(), null, null);
+        repository.saveEvent(fastEvt);
+        assertTrue(engine.deliver(fastEvt).delivered());
+
+        release.countDown();
+        for (Thread t : workers) {
+            t.join(5000);
+        }
+    }
 }
