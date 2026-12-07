@@ -2,10 +2,6 @@ package com.webhook.engine.config;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.webhook.engine.adapter.http.JavaHttpWebhookClientAdapter;
-import com.webhook.engine.adapter.memory.InMemoryIdempotencyStoreAdapter;
-import com.webhook.engine.adapter.memory.InMemoryOutboxAdapter;
-import com.webhook.engine.adapter.memory.InMemoryWebhookQueueAdapter;
-import com.webhook.engine.adapter.memory.InMemoryWebhookRepositoryAdapter;
 import com.webhook.engine.adapter.postgres.PostgresWebhookRepositoryAdapter;
 import com.webhook.engine.adapter.sqs.SqsWebhookQueueAdapter;
 import com.webhook.engine.port.IdempotencyStorePort;
@@ -167,30 +163,6 @@ public class EngineConfig {
             ObjectMapper objectMapper,
             Clock clock) {
         return new PostgresWebhookRepositoryAdapter(jdbcTemplate, objectMapper, clock);
-    }
-
-    @Bean
-    @ConditionalOnMissingBean(WebhookQueuePort.class)
-    public WebhookQueuePort inMemoryWebhookQueueAdapter(Clock clock) {
-        return new InMemoryWebhookQueueAdapter(clock);
-    }
-
-    @Bean
-    @ConditionalOnMissingBean(WebhookRepositoryPort.class)
-    public WebhookRepositoryPort inMemoryWebhookRepositoryAdapter() {
-        return new InMemoryWebhookRepositoryAdapter();
-    }
-
-    @Bean
-    @ConditionalOnMissingBean(IdempotencyStorePort.class)
-    public IdempotencyStorePort inMemoryIdempotencyStoreAdapter(Clock clock) {
-        return new InMemoryIdempotencyStoreAdapter(clock);
-    }
-
-    @Bean
-    @ConditionalOnMissingBean(OutboxPort.class)
-    public OutboxPort inMemoryOutboxAdapter(Clock clock, WebhookRepositoryPort repository) {
-        return new InMemoryOutboxAdapter(clock, repository);
     }
 
     @Bean

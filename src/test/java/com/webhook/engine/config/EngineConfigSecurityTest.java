@@ -20,6 +20,26 @@ class EngineConfigSecurityTest {
         io.micrometer.core.instrument.MeterRegistry meterRegistry() {
             return new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
         }
+
+        @Bean
+        com.webhook.engine.port.WebhookQueuePort queue(Clock clock) {
+            return new com.webhook.engine.adapter.memory.InMemoryWebhookQueueAdapter(clock);
+        }
+
+        @Bean
+        com.webhook.engine.port.WebhookRepositoryPort repository() {
+            return new com.webhook.engine.adapter.memory.InMemoryWebhookRepositoryAdapter();
+        }
+
+        @Bean
+        com.webhook.engine.port.IdempotencyStorePort idempotency(Clock clock) {
+            return new com.webhook.engine.adapter.memory.InMemoryIdempotencyStoreAdapter(clock);
+        }
+
+        @Bean
+        com.webhook.engine.port.OutboxPort outbox(Clock clock, com.webhook.engine.port.WebhookRepositoryPort repo) {
+            return new com.webhook.engine.adapter.memory.InMemoryOutboxAdapter(clock, repo);
+        }
     }
 
     private final ApplicationContextRunner contextRunner = new ApplicationContextRunner()

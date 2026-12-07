@@ -34,6 +34,28 @@ class WebhookControllerIntegrationTest {
         WebhookHttpClientPort stubHttpClient() {
             return (url, body, headers) -> new HttpResponse(200, "{\"received\":true}", null);
         }
+
+        @Bean
+        com.webhook.engine.port.WebhookQueuePort inMemoryQueue(java.time.Clock clock) {
+            return new com.webhook.engine.adapter.memory.InMemoryWebhookQueueAdapter(clock);
+        }
+
+        @Bean
+        com.webhook.engine.port.WebhookRepositoryPort inMemoryRepository() {
+            return new com.webhook.engine.adapter.memory.InMemoryWebhookRepositoryAdapter();
+        }
+
+        @Bean
+        com.webhook.engine.port.IdempotencyStorePort inMemoryIdempotency(java.time.Clock clock) {
+            return new com.webhook.engine.adapter.memory.InMemoryIdempotencyStoreAdapter(clock);
+        }
+
+        @Bean
+        com.webhook.engine.port.OutboxPort inMemoryOutbox(
+                java.time.Clock clock,
+                com.webhook.engine.port.WebhookRepositoryPort repository) {
+            return new com.webhook.engine.adapter.memory.InMemoryOutboxAdapter(clock, repository);
+        }
     }
 
     @Autowired
