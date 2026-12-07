@@ -30,6 +30,7 @@ public class WebhookProperties {
         private long httpConnectTimeoutMs = 3_000;
         private long httpRequestTimeoutMs = 5_000;
         private long pollIntervalMs = 200;
+        private long maxEventAgeHours = 24;
 
         public int getMaxAttempts() { return maxAttempts; }
         public void setMaxAttempts(int maxAttempts) { this.maxAttempts = maxAttempts; }
@@ -51,6 +52,8 @@ public class WebhookProperties {
         public void setHttpRequestTimeoutMs(long v) { this.httpRequestTimeoutMs = v; }
         public long getPollIntervalMs() { return pollIntervalMs; }
         public void setPollIntervalMs(long v) { this.pollIntervalMs = v; }
+        public long getMaxEventAgeHours() { return maxEventAgeHours; }
+        public void setMaxEventAgeHours(long v) { this.maxEventAgeHours = v; }
     }
 
     public static class Aws {

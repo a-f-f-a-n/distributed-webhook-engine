@@ -282,6 +282,7 @@ public class EngineConfig {
                 e.getMaxAttempts(),
                 32,
                 Duration.ofSeconds(leaseSeconds),
+                Duration.ofHours(e.getMaxEventAgeHours()),
                 clock
         );
     }

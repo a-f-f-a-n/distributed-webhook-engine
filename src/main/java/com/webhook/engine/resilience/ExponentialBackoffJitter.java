@@ -2,6 +2,8 @@ package com.webhook.engine.resilience;
 
 import java.time.Duration;
 import java.util.Objects;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.Supplier;
 import java.util.random.RandomGenerator;
 
 /**
@@ -13,16 +15,22 @@ public class ExponentialBackoffJitter {
     private final Duration baseDelay;
     private final Duration maxDelay;
     private final double multiplier;
-    private final RandomGenerator random;
+    private final Supplier<RandomGenerator> randomSupplier;
 
     public ExponentialBackoffJitter(Duration baseDelay, Duration maxDelay, double multiplier) {
-        this(baseDelay, maxDelay, multiplier, RandomGenerator.getDefault());
+        this(baseDelay, maxDelay, multiplier, (Supplier<RandomGenerator>) ThreadLocalRandom::current);
     }
 
     public ExponentialBackoffJitter(Duration baseDelay, Duration maxDelay, double multiplier, RandomGenerator random) {
+        this(baseDelay, maxDelay, multiplier, () -> Objects.requireNonNull(random, "random must not be null"));
+        Objects.requireNonNull(random, "random must not be null");
+    }
+
+    private ExponentialBackoffJitter(
+            Duration baseDelay, Duration maxDelay, double multiplier, Supplier<RandomGenerator> randomSupplier) {
         Objects.requireNonNull(baseDelay, "baseDelay must not be null");
         Objects.requireNonNull(maxDelay, "maxDelay must not be null");
-        Objects.requireNonNull(random, "random must not be null");
+        Objects.requireNonNull(randomSupplier, "randomSupplier must not be null");
         if (baseDelay.isNegative() || baseDelay.isZero()) {
             throw new IllegalArgumentException("baseDelay must be > 0");
         }
@@ -35,7 +43,7 @@ public class ExponentialBackoffJitter {
         this.baseDelay = baseDelay;
         this.maxDelay = maxDelay;
         this.multiplier = multiplier;
-        this.random = random;
+        this.randomSupplier = randomSupplier;
     }
 
     public Duration nextDelay(int attempt) {
@@ -48,7 +56,7 @@ public class ExponentialBackoffJitter {
         if (boundedMillis <= 0) {
             return Duration.ZERO;
         }
-        long jitteredMillis = random.nextLong(boundedMillis + 1);
+        long jitteredMillis = randomSupplier.get().nextLong(boundedMillis + 1);
         return Duration.ofMillis(jitteredMillis);
     }
 

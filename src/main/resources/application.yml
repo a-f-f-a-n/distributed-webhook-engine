@@ -1,6 +1,11 @@
+server:
+  shutdown: graceful
+
 spring:
   application:
     name: distributed-webhook-engine
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
   task:
     scheduling:
       pool:
@@ -21,6 +26,7 @@ webhook:
     http-connect-timeout-ms: 3000
     http-request-timeout-ms: 5000
     poll-interval-ms: 200
+    max-event-age-hours: 24
   aws:
     enabled: false
     region: us-east-1

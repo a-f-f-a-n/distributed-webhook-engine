@@ -68,9 +68,11 @@ public class WebhookDeliveryEngine implements AutoCloseable {
     private final OutboxPort outbox;
     private final com.webhook.engine.security.SecretEncryptor secretEncryptor;
     private static final Duration DEFAULT_DELIVERY_LEASE = Duration.ofSeconds(30);
+    private static final Duration DEFAULT_MAX_EVENT_AGE = Duration.ofHours(24);
 
     private final int maxAttempts;
     private final Duration deliveryLeaseDuration;
+    private final Duration maxEventAge;
     private final Clock clock;
     private final java.util.concurrent.ConcurrentMap<String, CachedEndpoint> endpointCache =
             new java.util.concurrent.ConcurrentHashMap<>();
@@ -154,6 +156,29 @@ public class WebhookDeliveryEngine implements AutoCloseable {
             int maxInFlightDeliveries,
             Duration deliveryLeaseDuration,
             Clock clock) {
+        this(repository, queue, httpClient, hmacSigner, rateLimiter, circuitBreaker, backoff,
+                scheduler, idempotencyStore, outbox, secretEncryptor, meterRegistry,
+                maxAttempts, maxInFlightDeliveries, deliveryLeaseDuration, DEFAULT_MAX_EVENT_AGE, clock);
+    }
+
+    public WebhookDeliveryEngine(
+            WebhookRepositoryPort repository,
+            WebhookQueuePort queue,
+            WebhookHttpClientPort httpClient,
+            HmacSigner hmacSigner,
+            TokenBucketRateLimiter rateLimiter,
+            CircuitBreaker circuitBreaker,
+            ExponentialBackoffJitter backoff,
+            DeficitRoundRobinScheduler<QueueMessage> scheduler,
+            IdempotencyStorePort idempotencyStore,
+            OutboxPort outbox,
+            com.webhook.engine.security.SecretEncryptor secretEncryptor,
+            MeterRegistry meterRegistry,
+            int maxAttempts,
+            int maxInFlightDeliveries,
+            Duration deliveryLeaseDuration,
+            Duration maxEventAge,
+            Clock clock) {
         this.repository = Objects.requireNonNull(repository);
         this.queue = Objects.requireNonNull(queue);
         this.httpClient = Objects.requireNonNull(httpClient);
@@ -175,9 +200,14 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         if (deliveryLeaseDuration.isNegative() || deliveryLeaseDuration.isZero()) {
             throw new IllegalArgumentException("deliveryLeaseDuration must be > 0");
         }
+        Objects.requireNonNull(maxEventAge, "maxEventAge must not be null");
+        if (maxEventAge.isNegative() || maxEventAge.isZero()) {
+            throw new IllegalArgumentException("maxEventAge must be > 0");
+        }
         this.inFlightSemaphore = new Semaphore(maxInFlightDeliveries);
         this.maxAttempts = maxAttempts;
         this.deliveryLeaseDuration = deliveryLeaseDuration;
+        this.maxEventAge = maxEventAge;
         this.clock = Objects.requireNonNull(clock);
 
         Objects.requireNonNull(meterRegistry);
@@ -287,6 +317,14 @@ public class WebhookDeliveryEngine implements AutoCloseable {
     @Override
     public void close() {
         deliveryExecutor.shutdown();
+        try {
+            if (!deliveryExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
+                deliveryExecutor.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            deliveryExecutor.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
     }
 
     public DeliveryResult deliver(WebhookEvent incoming) {
@@ -338,8 +376,8 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         }
 
         Duration age = Duration.between(claimed.generationStartedAt(), now);
-        if (age.compareTo(Duration.ofHours(24)) >= 0) {
-            String reason = "Max event age (24h) exceeded";
+        if (age.compareTo(maxEventAge) >= 0) {
+            String reason = "Max event age (" + maxEventAge.toHours() + "h) exceeded";
             WebhookEvent dead = claimed.withDeadLetter(claimed.attemptCount(), reason);
             if (!transitionWithOutbox(claimed, dead, OutboxPort.Destination.DLQ, 0)) {
                 log.warn("Stale delivery lease for event {} (version {}); skipping max-age DLQ transition",
@@ -361,9 +399,11 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         try {
             if (!rateLimiter.tryAcquire(endpoint.id(), endpoint.burstCapacity(), endpoint.maxRequestsPerSecond())) {
                 rateLimitedCounter.increment();
-                Duration delay = Duration.ofSeconds(1);
+                long delayMillis = 1000L + java.util.concurrent.ThreadLocalRandom.current().nextLong(500);
+                Duration delay = Duration.ofMillis(delayMillis);
+                int sqsDelaySeconds = (int) Math.ceil(delayMillis / 1000.0);
                 WebhookEvent rescheduled = claimed.withRetry(claimed.attemptCount(), now.plus(delay), "Rate limit exceeded");
-                if (!transitionWithOutbox(claimed, rescheduled, OutboxPort.Destination.MAIN, (int) delay.toSeconds())) {
+                if (!transitionWithOutbox(claimed, rescheduled, OutboxPort.Destination.MAIN, sqsDelaySeconds)) {
                     log.warn("Stale delivery lease for event {} (version {}); skipping rate-limit reschedule",
                             claimed.eventId(), claimed.version());
                     return DeliveryResult.deferred("Delivery lease expired");
