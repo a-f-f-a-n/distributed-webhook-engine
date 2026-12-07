@@ -21,8 +21,15 @@ jobs:
           distribution: 'temurin'
           cache: 'maven'
 
-      - name: Run unit and integration tests
-        run: mvn -B test
+      - name: Run tests, SpotBugs, and JaCoCo coverage gate
+        run: mvn -B verify
+
+      - name: Upload JaCoCo coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jacoco-report
+          path: target/site/jacoco
 
       - name: Package application
         run: mvn -B package -DskipTests
