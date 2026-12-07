@@ -78,14 +78,24 @@ public class EngineConfig {
     }
 
     @Bean
-    public TokenBucketRateLimiter tokenBucketRateLimiter(Clock clock) {
+    @org.springframework.context.annotation.Primary
+    @ConditionalOnProperty(prefix = "webhook.redis", name = "enabled", havingValue = "true")
+    public com.webhook.engine.resilience.RateLimiter redisRateLimiter(
+            org.springframework.data.redis.core.StringRedisTemplate redisTemplate,
+            Clock clock) {
+        return new com.webhook.engine.resilience.RedisTokenBucketRateLimiter(redisTemplate, clock);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(com.webhook.engine.resilience.RateLimiter.class)
+    public com.webhook.engine.resilience.RateLimiter tokenBucketRateLimiter(Clock clock) {
         return new TokenBucketRateLimiter(clock);
     }
 
     @Bean
     public FilterRegistrationBean<ApiKeyAuthFilter> apiKeyAuthFilter(
             WebhookProperties props,
-            TokenBucketRateLimiter rateLimiter,
+            com.webhook.engine.resilience.RateLimiter rateLimiter,
             org.springframework.core.env.Environment env) {
         var sec = props.getSecurity();
         boolean isProd = java.util.Arrays.asList(env.getActiveProfiles()).contains("prod");
@@ -181,7 +191,7 @@ public class EngineConfig {
             WebhookQueuePort queue,
             WebhookHttpClientPort httpClient,
             HmacSigner hmacSigner,
-            TokenBucketRateLimiter rateLimiter,
+            com.webhook.engine.resilience.RateLimiter rateLimiter,
             CircuitBreaker circuitBreaker,
             ExponentialBackoffJitter backoff,
             IdempotencyStorePort idempotencyStore,

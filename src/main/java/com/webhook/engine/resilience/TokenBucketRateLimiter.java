@@ -8,7 +8,7 @@ import java.util.concurrent.ConcurrentMap;
 /**
  * Thread-safe, per-key token bucket rate limiter.
  */
-public class TokenBucketRateLimiter {
+public class TokenBucketRateLimiter implements RateLimiter {
 
     private static final int MAX_TRACKED_BUCKETS = 10_000;
     private static final long IDLE_EVICT_MS = 300_000L;
@@ -24,6 +24,7 @@ public class TokenBucketRateLimiter {
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
     }
 
+    @Override
     public boolean tryAcquire(String key, int capacity, double refillPerSecond) {
         Objects.requireNonNull(key, "key must not be null");
         if (capacity <= 0) {

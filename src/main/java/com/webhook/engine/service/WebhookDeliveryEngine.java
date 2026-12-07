@@ -16,6 +16,7 @@ import com.webhook.engine.port.WebhookRepositoryPort;
 import com.webhook.engine.resilience.CircuitBreaker;
 import com.webhook.engine.resilience.DeficitRoundRobinScheduler;
 import com.webhook.engine.resilience.ExponentialBackoffJitter;
+import com.webhook.engine.resilience.RateLimiter;
 import com.webhook.engine.resilience.TokenBucketRateLimiter;
 import com.webhook.engine.security.HmacSigner;
 import io.micrometer.core.instrument.Counter;
@@ -55,7 +56,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
     private final WebhookQueuePort queue;
     private final WebhookHttpClientPort httpClient;
     private final HmacSigner hmacSigner;
-    private final TokenBucketRateLimiter rateLimiter;
+    private final RateLimiter rateLimiter;
     private final CircuitBreaker circuitBreaker;
     private final ExponentialBackoffJitter backoff;
     private final DeficitRoundRobinScheduler<QueueMessage> scheduler;
@@ -147,7 +148,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         private final WebhookQueuePort queue;
         private final WebhookHttpClientPort httpClient;
         private HmacSigner hmacSigner;
-        private TokenBucketRateLimiter rateLimiter;
+        private RateLimiter rateLimiter;
         private CircuitBreaker circuitBreaker;
         private ExponentialBackoffJitter backoff;
         private DeficitRoundRobinScheduler<QueueMessage> scheduler;
@@ -171,7 +172,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         }
 
         public Builder hmacSigner(HmacSigner hmacSigner) { this.hmacSigner = hmacSigner; return this; }
-        public Builder rateLimiter(TokenBucketRateLimiter rateLimiter) { this.rateLimiter = rateLimiter; return this; }
+        public Builder rateLimiter(RateLimiter rateLimiter) { this.rateLimiter = rateLimiter; return this; }
         public Builder circuitBreaker(CircuitBreaker circuitBreaker) { this.circuitBreaker = circuitBreaker; return this; }
         public Builder backoff(ExponentialBackoffJitter backoff) { this.backoff = backoff; return this; }
         public Builder scheduler(DeficitRoundRobinScheduler<QueueMessage> scheduler) { this.scheduler = scheduler; return this; }

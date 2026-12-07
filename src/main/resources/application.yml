@@ -36,6 +36,8 @@ webhook:
       dlq-url: ""
   postgres:
     enabled: false
+  redis:
+    enabled: false
 
 management:
   server:

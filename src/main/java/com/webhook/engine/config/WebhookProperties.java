@@ -8,6 +8,7 @@ public class WebhookProperties {
     private Engine engine = new Engine();
     private Aws aws = new Aws();
     private Postgres postgres = new Postgres();
+    private Redis redis = new Redis();
     private Security security = new Security();
 
     public Engine getEngine() { return engine; }
@@ -16,8 +17,17 @@ public class WebhookProperties {
     public void setAws(Aws aws) { this.aws = aws; }
     public Postgres getPostgres() { return postgres; }
     public void setPostgres(Postgres postgres) { this.postgres = postgres; }
+    public Redis getRedis() { return redis; }
+    public void setRedis(Redis redis) { this.redis = redis; }
     public Security getSecurity() { return security; }
     public void setSecurity(Security security) { this.security = security; }
+
+    public static class Redis {
+        private boolean enabled = false;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+    }
 
     public static class Engine {
         private int maxAttempts = 5;

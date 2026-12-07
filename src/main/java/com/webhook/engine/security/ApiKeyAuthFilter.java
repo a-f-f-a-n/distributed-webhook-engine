@@ -1,6 +1,6 @@
 package com.webhook.engine.security;
 
-import com.webhook.engine.resilience.TokenBucketRateLimiter;
+import com.webhook.engine.resilience.RateLimiter;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -21,13 +21,13 @@ public class ApiKeyAuthFilter extends OncePerRequestFilter {
     public static final String ATTR_TENANT_ID = "authenticatedTenantId";
 
     private final Map<String, String> apiKeysToTenants;
-    private final TokenBucketRateLimiter apiRateLimiter;
+    private final RateLimiter apiRateLimiter;
     private final int apiRequestsPerSecond;
     private final int apiBurstCapacity;
 
     public ApiKeyAuthFilter(
             Map<String, String> apiKeysToTenants,
-            TokenBucketRateLimiter apiRateLimiter,
+            RateLimiter apiRateLimiter,
             int apiRequestsPerSecond,
             int apiBurstCapacity) {
         this.apiKeysToTenants = Objects.requireNonNull(apiKeysToTenants);
