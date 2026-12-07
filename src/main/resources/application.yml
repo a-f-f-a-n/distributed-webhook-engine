@@ -34,11 +34,6 @@ webhook:
     sqs:
       queue-url: ""
       dlq-url: ""
-    dynamodb:
-      endpoints-table: webhook_endpoints
-      events-table: webhook_events
-      attempts-table: webhook_delivery_attempts
-      idempotency-table: webhook_idempotency
   postgres:
     enabled: false
 

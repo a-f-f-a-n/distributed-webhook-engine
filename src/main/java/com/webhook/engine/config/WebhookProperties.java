@@ -61,7 +61,6 @@ public class WebhookProperties {
         private String region = "us-east-1";
         private String endpointOverride = "";
         private Sqs sqs = new Sqs();
-        private DynamoDb dynamodb = new DynamoDb();
 
         public boolean isEnabled() { return enabled; }
         public void setEnabled(boolean enabled) { this.enabled = enabled; }
@@ -71,8 +70,6 @@ public class WebhookProperties {
         public void setEndpointOverride(String endpointOverride) { this.endpointOverride = endpointOverride; }
         public Sqs getSqs() { return sqs; }
         public void setSqs(Sqs sqs) { this.sqs = sqs; }
-        public DynamoDb getDynamodb() { return dynamodb; }
-        public void setDynamodb(DynamoDb dynamodb) { this.dynamodb = dynamodb; }
 
         public static class Sqs {
             private String queueUrl = "";
@@ -82,22 +79,6 @@ public class WebhookProperties {
             public void setQueueUrl(String queueUrl) { this.queueUrl = queueUrl; }
             public String getDlqUrl() { return dlqUrl; }
             public void setDlqUrl(String dlqUrl) { this.dlqUrl = dlqUrl; }
-        }
-
-        public static class DynamoDb {
-            private String endpointsTable = "webhook_endpoints";
-            private String eventsTable = "webhook_events";
-            private String attemptsTable = "webhook_delivery_attempts";
-            private String idempotencyTable = "webhook_idempotency";
-
-            public String getEndpointsTable() { return endpointsTable; }
-            public void setEndpointsTable(String endpointsTable) { this.endpointsTable = endpointsTable; }
-            public String getEventsTable() { return eventsTable; }
-            public void setEventsTable(String eventsTable) { this.eventsTable = eventsTable; }
-            public String getAttemptsTable() { return attemptsTable; }
-            public void setAttemptsTable(String attemptsTable) { this.attemptsTable = attemptsTable; }
-            public String getIdempotencyTable() { return idempotencyTable; }
-            public void setIdempotencyTable(String idempotencyTable) { this.idempotencyTable = idempotencyTable; }
         }
     }
 
