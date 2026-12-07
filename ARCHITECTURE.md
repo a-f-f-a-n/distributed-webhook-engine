@@ -2,7 +2,7 @@
 
 ## 1. System Overview
 
-`distributed-webhook-engine` is a fault-tolerant, multi-tenant webhook delivery system built on **Hexagonal Architecture (Ports & Adapters)**. The core engine (`WebhookDeliveryEngine`) is decoupled from transport, queueing, and persistence so the same pipeline runs in-memory for unit tests or against **PostgreSQL (Flyway + Transactional Outbox) + AWS SQS + DynamoDB** (via LocalStack or AWS).
+`distributed-webhook-engine` is a fault-tolerant, multi-tenant webhook delivery system built on **Hexagonal Architecture (Ports & Adapters)**. The core engine (`WebhookDeliveryEngine`) is decoupled from transport, queueing, and persistence so the same pipeline runs with in-memory test doubles for fast unit tests or against **PostgreSQL (Flyway + Transactional Outbox) + AWS SQS + Redis** (via LocalStack or AWS).
 
 ```text
 POST /api/v1/webhooks/dispatch (X-Api-Key, Idempotency-Key)
@@ -20,7 +20,7 @@ POST /api/v1/webhooks/dispatch (X-Api-Key, Idempotency-Key)
         ▼
 ┌─────────────────────────────────┐     1. Save WebhookEvent + OutboxEntry
 │ OutboxPort + OutboxPublisher    │ ──► 2. Claim via FOR UPDATE SKIP LOCKED
-└─────────────────────────────────┘     3. Mark SENT only after SQS accepts
+└─────────────────────────────────┘     3. Mark SENT only after SQS accepts (isolates poison rows)
         │
         ▼
 ┌─────────────────────────────────┐
@@ -29,13 +29,13 @@ POST /api/v1/webhooks/dispatch (X-Api-Key, Idempotency-Key)
         │
         ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│ WebhookDeliveryEngine (Bounded Semaphore + Java 21 Virtual Threads)         │
+│ WebhookDeliveryEngine (Bounded Semaphore + Per-Endpoint Cap + VThreads)     │
 │  1. DeficitRoundRobinScheduler ──► Fair multi-tenant batching               │
 │  2. CircuitBreaker (RingBuffer) ─► Sliding-window failure-rate protection   │
-│  3. TokenBucketRateLimiter     ──► Per-endpoint RPS & burst protection      │
+│  3. RateLimiter (Redis / Local) ─► Global per-endpoint RPS & burst control  │
 │  4. SecretEncryptor + HmacSigner ► Decrypt AES-256-GCM secret, sign payload │
 │  5. JavaHttpWebhookClient      ──► Apache HttpClient 5 connect-time DNS     │
-│                                    pinning, no redirects, 16KB abort cap    │
+│                                    pinning, wall-clock deadline, 2xx abort  │
 │  6. ExponentialBackoffJitter   ──► Retryable (5xx/429/408) vs Permanent 4xx │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
