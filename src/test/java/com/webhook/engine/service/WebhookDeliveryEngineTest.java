@@ -55,6 +55,18 @@ class WebhookDeliveryEngineTest {
         repository.saveEndpoint(endpoint);
     }
 
+    private WebhookDeliveryEngine.Builder engineBuilder(
+            com.webhook.engine.port.WebhookRepositoryPort repo,
+            com.webhook.engine.port.WebhookQueuePort q,
+            WebhookHttpClientPort client) {
+        return WebhookDeliveryEngine.builder(repo, q, client)
+                .hmacSigner(signer)
+                .rateLimiter(rateLimiter)
+                .circuitBreaker(circuitBreaker)
+                .backoff(backoff)
+                .clock(clock);
+    }
+
     @Test
     void deliversWithValidHmacSignatureOn2xx() {
         AtomicReference<Map<String, String>> capturedHeaders = new AtomicReference<>();
@@ -63,9 +75,7 @@ class WebhookDeliveryEngineTest {
             return new HttpResponse(200, "ok", null);
         };
 
-        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
-                repository, queue, httpClient, signer, rateLimiter, circuitBreaker, backoff, 3, clock
-        );
+        WebhookDeliveryEngine engine = engineBuilder(repository, queue, httpClient).maxAttempts(3).build();
 
         WebhookEvent event = new WebhookEvent(
                 "evt-1", "ep-1", "invoice.paid", "{\"total\":42}",
@@ -87,9 +97,7 @@ class WebhookDeliveryEngineTest {
     @Test
     void schedulesRetryAndEventuallyDeadLettersAfterMaxAttempts() {
         WebhookHttpClientPort failingClient = (url, body, headers) -> new HttpResponse(503, "unavailable", null);
-        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
-                repository, queue, failingClient, signer, rateLimiter, circuitBreaker, backoff, 2, clock
-        );
+        WebhookDeliveryEngine engine = engineBuilder(repository, queue, failingClient).maxAttempts(2).build();
 
         WebhookEvent event = new WebhookEvent(
                 "evt-2", "ep-1", "invoice.failed", "{}",
@@ -116,9 +124,7 @@ class WebhookDeliveryEngineTest {
     @Test
     void reschedulesWhenRateLimitExceeded() {
         WebhookHttpClientPort okClient = (url, body, headers) -> new HttpResponse(200, "ok", null);
-        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
-                repository, queue, okClient, signer, rateLimiter, circuitBreaker, backoff, 3, clock
-        );
+        WebhookDeliveryEngine engine = engineBuilder(repository, queue, okClient).maxAttempts(3).build();
 
         // Burst capacity is 2; consume both tokens
         for (int i = 1; i <= 2; i++) {
@@ -144,9 +150,7 @@ class WebhookDeliveryEngineTest {
     @Test
     void shortCircuitsWhenCircuitBreakerIsOpen() {
         WebhookHttpClientPort failingClient = (url, body, headers) -> new HttpResponse(500, "err", null);
-        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
-                repository, queue, failingClient, signer, rateLimiter, circuitBreaker, backoff, 5, clock
-        );
+        WebhookDeliveryEngine engine = engineBuilder(repository, queue, failingClient).maxAttempts(5).build();
 
         // 2 failures trip circuit breaker (threshold = 2)
         for (int i = 1; i <= 2; i++) {
@@ -191,9 +195,7 @@ class WebhookDeliveryEngineTest {
             return new HttpResponse(200, "ok", null);
         };
 
-        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
-                repository, queue, recordingClient, signer, rateLimiter, circuitBreaker, backoff, 3, clock
-        );
+        WebhookDeliveryEngine engine = engineBuilder(repository, queue, recordingClient).maxAttempts(3).build();
 
         // Tenant 1 floods 12 events before Tenant 2 submits 2 events
         for (int i = 1; i <= 12; i++) {
@@ -238,12 +240,10 @@ class WebhookDeliveryEngineTest {
             }
         };
 
-        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
-                repository, queue, failingThenOk, signer, rateLimiter, circuitBreaker, backoff,
-                new com.webhook.engine.resilience.DeficitRoundRobinScheduler<>(),
-                new com.webhook.engine.adapter.memory.InMemoryIdempotencyStoreAdapter(clock),
-                registry, 1, clock
-        );
+        WebhookDeliveryEngine engine = engineBuilder(repository, queue, failingThenOk)
+                .meterRegistry(registry)
+                .maxAttempts(1)
+                .build();
 
         WebhookEvent event = new WebhookEvent(
                 "evt-idem", "ep-1", "order.paid", "{\"amount\":10}",
@@ -301,13 +301,11 @@ class WebhookDeliveryEngineTest {
         };
 
         java.util.concurrent.CountDownLatch delivered = new java.util.concurrent.CountDownLatch(1);
-        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
+        WebhookDeliveryEngine engine = engineBuilder(
                 countingRepo, queue, (url, body, headers) -> {
                     delivered.countDown();
                     return new HttpResponse(200, "ok", null);
-                },
-                signer, rateLimiter, circuitBreaker, backoff, 3, clock
-        );
+                }).maxAttempts(3).build();
 
         WebhookEvent event = new WebhookEvent(
                 "evt-cache", "ep-1", "ping", "{}", Map.of(), 0, DeliveryStatus.PENDING, clock.instant(), null, null
@@ -338,9 +336,7 @@ class WebhookDeliveryEngineTest {
     @Test
     void permanent4xxSkipsRetriesAndMovesDirectlyToDlq() {
         WebhookHttpClientPort badRequestClient = (url, body, headers) -> new HttpResponse(400, "bad payload", null);
-        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
-                repository, queue, badRequestClient, signer, rateLimiter, circuitBreaker, backoff, 5, clock
-        );
+        WebhookDeliveryEngine engine = engineBuilder(repository, queue, badRequestClient).maxAttempts(5).build();
 
         WebhookEvent event = new WebhookEvent(
                 "evt-400", "ep-1", "order.created", "{}", Map.of(), 0,
@@ -362,9 +358,7 @@ class WebhookDeliveryEngineTest {
             attempted.countDown();
             throw new RuntimeException("simulated worker crash");
         };
-        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
-                repository, leaseQueue, crashingClient, signer, rateLimiter, circuitBreaker, backoff, 3, clock
-        );
+        WebhookDeliveryEngine engine = engineBuilder(repository, leaseQueue, crashingClient).maxAttempts(3).build();
 
         WebhookEvent event = new WebhookEvent(
                 "evt-crash", "ep-1", "ping", "{}", Map.of(), 0,
@@ -395,9 +389,7 @@ class WebhookDeliveryEngineTest {
             httpCalls.incrementAndGet();
             return new HttpResponse(200, "ok", null);
         };
-        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
-                repository, queue, countingClient, signer, rateLimiter, circuitBreaker, backoff, 3, clock
-        );
+        WebhookDeliveryEngine engine = engineBuilder(repository, queue, countingClient).maxAttempts(3).build();
 
         WebhookEvent v0 = new WebhookEvent(
                 "evt-lease", "ep-1", "ping", "{}", Map.of(), 0, 0, 0L,
@@ -432,16 +424,12 @@ class WebhookDeliveryEngineTest {
         );
         repository.saveEvent(v0);
 
-        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
-                repository, queue,
-                (url, body, headers) -> {
+        WebhookDeliveryEngine engine = engineBuilder(repository, queue, (url, body, headers) -> {
                     // Simulate slow HTTP call during which another worker acquires a new claim and delivers
                     WebhookEvent current = repository.findEventById("evt-fence").orElseThrow();
                     repository.saveEvent(current.withLeaseClaim().withDelivered());
                     return new HttpResponse(200, "ok", null);
-                },
-                signer, rateLimiter, circuitBreaker, backoff, 3, clock
-        );
+                }).maxAttempts(3).build();
 
         DeliveryResult result = engine.deliver(v0);
         assertFalse(result.shouldAcknowledge());
@@ -450,10 +438,7 @@ class WebhookDeliveryEngineTest {
 
     @Test
     void deadLettersEventsExceedingMaxAge24HoursAndAllowsFreshWindowOnReplay() {
-        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
-                repository, queue, (url, body, headers) -> new HttpResponse(200, "ok", null),
-                signer, rateLimiter, circuitBreaker, backoff, 3, clock
-        );
+        WebhookDeliveryEngine engine = engineBuilder(repository, queue, (url, body, headers) -> new HttpResponse(200, "ok", null)).maxAttempts(3).build();
 
         WebhookEvent oldEvent = new WebhookEvent(
                 "evt-old", "ep-1", "ping", "{}", Map.of(), 0,
@@ -496,9 +481,7 @@ class WebhookDeliveryEngineTest {
             return new HttpResponse(200, null, null);
         };
 
-        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
-                repository, queue, client, signer, rateLimiter, circuitBreaker, backoff, 3, clock
-        );
+        WebhookDeliveryEngine engine = engineBuilder(repository, queue, client).maxAttempts(3).build();
 
         java.util.List<Thread> workers = new java.util.ArrayList<>();
         for (int i = 0; i < 8; i++) {
@@ -542,15 +525,7 @@ class WebhookDeliveryEngineTest {
                 "enc:v1:not-valid-base64!!!", true, 10, 2, clock.instant());
         repository.saveEndpoint(badCryptoEp);
 
-        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
-                repository, queue, (url, body, headers) -> new HttpResponse(200, null, null),
-                signer, rateLimiter, circuitBreaker, backoff,
-                new com.webhook.engine.resilience.DeficitRoundRobinScheduler<>(),
-                new com.webhook.engine.adapter.memory.InMemoryIdempotencyStoreAdapter(clock),
-                null, encryptor,
-                new io.micrometer.core.instrument.simple.SimpleMeterRegistry(),
-                3, 32, clock
-        );
+        WebhookDeliveryEngine engine = engineBuilder(repository, queue, (url, body, headers) -> new HttpResponse(200, null, null)).secretEncryptor(encryptor).maxAttempts(3).maxInFlightDeliveries(32).build();
 
         WebhookEvent evt = new WebhookEvent(
                 "evt-bad-crypto", "ep-bad-crypto", "ping", "{}", Map.of(), 0,

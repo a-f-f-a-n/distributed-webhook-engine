@@ -220,24 +220,21 @@ public class EngineConfig {
             Clock clock) {
         var e = props.getEngine();
         long leaseSeconds = Math.max(30L, (e.getHttpConnectTimeoutMs() + e.getHttpRequestTimeoutMs()) / 1000L + 15L);
-        return new WebhookDeliveryEngine(
-                repository,
-                queue,
-                httpClient,
-                hmacSigner,
-                rateLimiter,
-                circuitBreaker,
-                backoff,
-                new DeficitRoundRobinScheduler<WebhookQueuePort.QueueMessage>(),
-                idempotencyStore,
-                outbox,
-                secretEncryptor,
-                meterRegistry,
-                e.getMaxAttempts(),
-                32,
-                Duration.ofSeconds(leaseSeconds),
-                Duration.ofHours(e.getMaxEventAgeHours()),
-                clock
-        );
+        return WebhookDeliveryEngine.builder(repository, queue, httpClient)
+                .hmacSigner(hmacSigner)
+                .rateLimiter(rateLimiter)
+                .circuitBreaker(circuitBreaker)
+                .backoff(backoff)
+                .scheduler(new DeficitRoundRobinScheduler<>())
+                .idempotencyStore(idempotencyStore)
+                .outbox(outbox)
+                .secretEncryptor(secretEncryptor)
+                .meterRegistry(meterRegistry)
+                .maxAttempts(e.getMaxAttempts())
+                .maxInFlightDeliveries(32)
+                .deliveryLeaseDuration(Duration.ofSeconds(leaseSeconds))
+                .maxEventAge(Duration.ofHours(e.getMaxEventAgeHours()))
+                .clock(clock)
+                .build();
     }
 }

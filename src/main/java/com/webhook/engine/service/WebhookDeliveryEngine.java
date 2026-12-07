@@ -86,142 +86,108 @@ public class WebhookDeliveryEngine implements AutoCloseable {
     private final Counter circuitOpenCounter;
     private final Timer deliveryTimer;
 
-    public WebhookDeliveryEngine(
-            WebhookRepositoryPort repository,
-            WebhookQueuePort queue,
-            WebhookHttpClientPort httpClient,
-            HmacSigner hmacSigner,
-            TokenBucketRateLimiter rateLimiter,
-            CircuitBreaker circuitBreaker,
-            ExponentialBackoffJitter backoff,
-            int maxAttempts,
-            Clock clock) {
-        this(repository, queue, httpClient, hmacSigner, rateLimiter, circuitBreaker, backoff,
-                new DeficitRoundRobinScheduler<>(), new InMemoryIdempotencyStoreAdapter(clock),
-                null, null, new SimpleMeterRegistry(), maxAttempts, DEFAULT_MAX_IN_FLIGHT, DEFAULT_DELIVERY_LEASE, clock);
-    }
-
-    public WebhookDeliveryEngine(
-            WebhookRepositoryPort repository,
-            WebhookQueuePort queue,
-            WebhookHttpClientPort httpClient,
-            HmacSigner hmacSigner,
-            TokenBucketRateLimiter rateLimiter,
-            CircuitBreaker circuitBreaker,
-            ExponentialBackoffJitter backoff,
-            DeficitRoundRobinScheduler<QueueMessage> scheduler,
-            IdempotencyStorePort idempotencyStore,
-            MeterRegistry meterRegistry,
-            int maxAttempts,
-            Clock clock) {
-        this(repository, queue, httpClient, hmacSigner, rateLimiter, circuitBreaker, backoff,
-                scheduler, idempotencyStore, null, null, meterRegistry, maxAttempts, DEFAULT_MAX_IN_FLIGHT, DEFAULT_DELIVERY_LEASE, clock);
-    }
-
-    public WebhookDeliveryEngine(
-            WebhookRepositoryPort repository,
-            WebhookQueuePort queue,
-            WebhookHttpClientPort httpClient,
-            HmacSigner hmacSigner,
-            TokenBucketRateLimiter rateLimiter,
-            CircuitBreaker circuitBreaker,
-            ExponentialBackoffJitter backoff,
-            DeficitRoundRobinScheduler<QueueMessage> scheduler,
-            IdempotencyStorePort idempotencyStore,
-            OutboxPort outbox,
-            com.webhook.engine.security.SecretEncryptor secretEncryptor,
-            MeterRegistry meterRegistry,
-            int maxAttempts,
-            int maxInFlightDeliveries,
-            Clock clock) {
-        this(repository, queue, httpClient, hmacSigner, rateLimiter, circuitBreaker, backoff,
-                scheduler, idempotencyStore, outbox, secretEncryptor, meterRegistry,
-                maxAttempts, maxInFlightDeliveries, DEFAULT_DELIVERY_LEASE, clock);
-    }
-
-    public WebhookDeliveryEngine(
-            WebhookRepositoryPort repository,
-            WebhookQueuePort queue,
-            WebhookHttpClientPort httpClient,
-            HmacSigner hmacSigner,
-            TokenBucketRateLimiter rateLimiter,
-            CircuitBreaker circuitBreaker,
-            ExponentialBackoffJitter backoff,
-            DeficitRoundRobinScheduler<QueueMessage> scheduler,
-            IdempotencyStorePort idempotencyStore,
-            OutboxPort outbox,
-            com.webhook.engine.security.SecretEncryptor secretEncryptor,
-            MeterRegistry meterRegistry,
-            int maxAttempts,
-            int maxInFlightDeliveries,
-            Duration deliveryLeaseDuration,
-            Clock clock) {
-        this(repository, queue, httpClient, hmacSigner, rateLimiter, circuitBreaker, backoff,
-                scheduler, idempotencyStore, outbox, secretEncryptor, meterRegistry,
-                maxAttempts, maxInFlightDeliveries, deliveryLeaseDuration, DEFAULT_MAX_EVENT_AGE, clock);
-    }
-
-    public WebhookDeliveryEngine(
-            WebhookRepositoryPort repository,
-            WebhookQueuePort queue,
-            WebhookHttpClientPort httpClient,
-            HmacSigner hmacSigner,
-            TokenBucketRateLimiter rateLimiter,
-            CircuitBreaker circuitBreaker,
-            ExponentialBackoffJitter backoff,
-            DeficitRoundRobinScheduler<QueueMessage> scheduler,
-            IdempotencyStorePort idempotencyStore,
-            OutboxPort outbox,
-            com.webhook.engine.security.SecretEncryptor secretEncryptor,
-            MeterRegistry meterRegistry,
-            int maxAttempts,
-            int maxInFlightDeliveries,
-            Duration deliveryLeaseDuration,
-            Duration maxEventAge,
-            Clock clock) {
-        this.repository = Objects.requireNonNull(repository);
-        this.queue = Objects.requireNonNull(queue);
-        this.httpClient = Objects.requireNonNull(httpClient);
-        this.hmacSigner = Objects.requireNonNull(hmacSigner);
-        this.rateLimiter = Objects.requireNonNull(rateLimiter);
-        this.circuitBreaker = Objects.requireNonNull(circuitBreaker);
-        this.backoff = Objects.requireNonNull(backoff);
-        this.scheduler = Objects.requireNonNull(scheduler);
-        this.idempotencyStore = Objects.requireNonNull(idempotencyStore);
-        this.outbox = outbox;
-        this.secretEncryptor = secretEncryptor;
-        if (maxAttempts <= 0) {
+    private WebhookDeliveryEngine(Builder b) {
+        this.repository = Objects.requireNonNull(b.repository, "repository must not be null");
+        this.queue = Objects.requireNonNull(b.queue, "queue must not be null");
+        this.httpClient = Objects.requireNonNull(b.httpClient, "httpClient must not be null");
+        this.clock = Objects.requireNonNull(b.clock, "clock must not be null");
+        this.hmacSigner = b.hmacSigner != null ? b.hmacSigner : new HmacSigner();
+        this.rateLimiter = b.rateLimiter != null ? b.rateLimiter : new TokenBucketRateLimiter(this.clock);
+        this.circuitBreaker = Objects.requireNonNull(b.circuitBreaker, "circuitBreaker must not be null");
+        this.backoff = Objects.requireNonNull(b.backoff, "backoff must not be null");
+        this.scheduler = b.scheduler != null ? b.scheduler : new DeficitRoundRobinScheduler<>();
+        this.idempotencyStore = b.idempotencyStore != null
+                ? b.idempotencyStore
+                : new InMemoryIdempotencyStoreAdapter(this.clock);
+        this.outbox = b.outbox;
+        this.secretEncryptor = b.secretEncryptor;
+        if (b.maxAttempts <= 0) {
             throw new IllegalArgumentException("maxAttempts must be > 0");
         }
-        if (maxInFlightDeliveries <= 0) {
+        if (b.maxInFlightDeliveries <= 0) {
             throw new IllegalArgumentException("maxInFlightDeliveries must be > 0");
         }
-        Objects.requireNonNull(deliveryLeaseDuration, "deliveryLeaseDuration must not be null");
-        if (deliveryLeaseDuration.isNegative() || deliveryLeaseDuration.isZero()) {
+        Objects.requireNonNull(b.deliveryLeaseDuration, "deliveryLeaseDuration must not be null");
+        if (b.deliveryLeaseDuration.isNegative() || b.deliveryLeaseDuration.isZero()) {
             throw new IllegalArgumentException("deliveryLeaseDuration must be > 0");
         }
-        Objects.requireNonNull(maxEventAge, "maxEventAge must not be null");
-        if (maxEventAge.isNegative() || maxEventAge.isZero()) {
+        Objects.requireNonNull(b.maxEventAge, "maxEventAge must not be null");
+        if (b.maxEventAge.isNegative() || b.maxEventAge.isZero()) {
             throw new IllegalArgumentException("maxEventAge must be > 0");
         }
-        this.inFlightSemaphore = new Semaphore(maxInFlightDeliveries);
-        this.maxAttempts = maxAttempts;
-        this.deliveryLeaseDuration = deliveryLeaseDuration;
-        this.maxEventAge = maxEventAge;
-        this.clock = Objects.requireNonNull(clock);
+        int maxInFlight = b.maxInFlightDeliveries;
+        this.inFlightSemaphore = new Semaphore(maxInFlight);
+        this.maxAttempts = b.maxAttempts;
+        this.deliveryLeaseDuration = b.deliveryLeaseDuration;
+        this.maxEventAge = b.maxEventAge;
 
-        Objects.requireNonNull(meterRegistry);
-        this.successCounter = meterRegistry.counter("webhook.delivery.success");
-        this.failureCounter = meterRegistry.counter("webhook.delivery.failure");
-        this.dlqCounter = meterRegistry.counter("webhook.delivery.dlq");
-        this.rateLimitedCounter = meterRegistry.counter("webhook.delivery.rate_limited");
-        this.circuitOpenCounter = meterRegistry.counter("webhook.delivery.circuit_open");
+        MeterRegistry registry = b.meterRegistry != null ? b.meterRegistry : new SimpleMeterRegistry();
+        this.successCounter = registry.counter("webhook.delivery.success");
+        this.failureCounter = registry.counter("webhook.delivery.failure");
+        this.dlqCounter = registry.counter("webhook.delivery.dlq");
+        this.rateLimitedCounter = registry.counter("webhook.delivery.rate_limited");
+        this.circuitOpenCounter = registry.counter("webhook.delivery.circuit_open");
         this.deliveryTimer = Timer.builder("webhook.delivery.latency")
                 .publishPercentileHistogram()
-                .register(meterRegistry);
+                .register(registry);
         Gauge.builder("webhook.delivery.in_flight", this.inFlightSemaphore,
-                sem -> maxInFlightDeliveries - sem.availablePermits())
-                .register(meterRegistry);
+                sem -> maxInFlight - sem.availablePermits())
+                .register(registry);
+    }
+
+    public static Builder builder(
+            WebhookRepositoryPort repository,
+            WebhookQueuePort queue,
+            WebhookHttpClientPort httpClient) {
+        return new Builder(repository, queue, httpClient);
+    }
+
+    public static final class Builder {
+        private final WebhookRepositoryPort repository;
+        private final WebhookQueuePort queue;
+        private final WebhookHttpClientPort httpClient;
+        private HmacSigner hmacSigner;
+        private TokenBucketRateLimiter rateLimiter;
+        private CircuitBreaker circuitBreaker;
+        private ExponentialBackoffJitter backoff;
+        private DeficitRoundRobinScheduler<QueueMessage> scheduler;
+        private IdempotencyStorePort idempotencyStore;
+        private OutboxPort outbox;
+        private com.webhook.engine.security.SecretEncryptor secretEncryptor;
+        private MeterRegistry meterRegistry;
+        private int maxAttempts = 5;
+        private int maxInFlightDeliveries = DEFAULT_MAX_IN_FLIGHT;
+        private Duration deliveryLeaseDuration = DEFAULT_DELIVERY_LEASE;
+        private Duration maxEventAge = DEFAULT_MAX_EVENT_AGE;
+        private Clock clock = Clock.systemUTC();
+
+        private Builder(
+                WebhookRepositoryPort repository,
+                WebhookQueuePort queue,
+                WebhookHttpClientPort httpClient) {
+            this.repository = repository;
+            this.queue = queue;
+            this.httpClient = httpClient;
+        }
+
+        public Builder hmacSigner(HmacSigner hmacSigner) { this.hmacSigner = hmacSigner; return this; }
+        public Builder rateLimiter(TokenBucketRateLimiter rateLimiter) { this.rateLimiter = rateLimiter; return this; }
+        public Builder circuitBreaker(CircuitBreaker circuitBreaker) { this.circuitBreaker = circuitBreaker; return this; }
+        public Builder backoff(ExponentialBackoffJitter backoff) { this.backoff = backoff; return this; }
+        public Builder scheduler(DeficitRoundRobinScheduler<QueueMessage> scheduler) { this.scheduler = scheduler; return this; }
+        public Builder idempotencyStore(IdempotencyStorePort idempotencyStore) { this.idempotencyStore = idempotencyStore; return this; }
+        public Builder outbox(OutboxPort outbox) { this.outbox = outbox; return this; }
+        public Builder secretEncryptor(com.webhook.engine.security.SecretEncryptor secretEncryptor) { this.secretEncryptor = secretEncryptor; return this; }
+        public Builder meterRegistry(MeterRegistry meterRegistry) { this.meterRegistry = meterRegistry; return this; }
+        public Builder maxAttempts(int maxAttempts) { this.maxAttempts = maxAttempts; return this; }
+        public Builder maxInFlightDeliveries(int maxInFlightDeliveries) { this.maxInFlightDeliveries = maxInFlightDeliveries; return this; }
+        public Builder deliveryLeaseDuration(Duration deliveryLeaseDuration) { this.deliveryLeaseDuration = deliveryLeaseDuration; return this; }
+        public Builder maxEventAge(Duration maxEventAge) { this.maxEventAge = maxEventAge; return this; }
+        public Builder clock(Clock clock) { this.clock = clock; return this; }
+
+        public WebhookDeliveryEngine build() {
+            return new WebhookDeliveryEngine(this);
+        }
     }
 
     public WebhookEvent submit(WebhookEvent event) {
