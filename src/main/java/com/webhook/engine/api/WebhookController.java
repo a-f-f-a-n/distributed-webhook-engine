@@ -41,6 +41,7 @@ public class WebhookController {
     private static final int MAX_HEADER_KEY_LENGTH = 128;
     private static final int MAX_HEADER_VALUE_LENGTH = 2048;
     private static final int MAX_SERIALIZED_UTF8_BYTES = 200 * 1024;
+    private static final int MAX_SQS_SERIALIZED_BYTES = 240 * 1024;
 
     private final WebhookRepositoryPort repository;
     private final WebhookDeliveryEngine deliveryEngine;
@@ -48,6 +49,7 @@ public class WebhookController {
     private final SecretEncryptor secretEncryptor;
     private final OutboxPort outbox;
     private final java.time.Clock clock;
+    private final com.fasterxml.jackson.databind.ObjectMapper objectMapper;
 
     public WebhookController(
             WebhookRepositoryPort repository,
@@ -56,12 +58,27 @@ public class WebhookController {
             SecretEncryptor secretEncryptor,
             Optional<OutboxPort> outbox,
             java.time.Clock clock) {
+        this(repository, deliveryEngine, urlValidator, secretEncryptor, outbox, clock,
+                new com.fasterxml.jackson.databind.ObjectMapper()
+                        .registerModule(new com.fasterxml.jackson.datatype.jsr310.JavaTimeModule()));
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public WebhookController(
+            WebhookRepositoryPort repository,
+            WebhookDeliveryEngine deliveryEngine,
+            UrlValidator urlValidator,
+            SecretEncryptor secretEncryptor,
+            Optional<OutboxPort> outbox,
+            java.time.Clock clock,
+            com.fasterxml.jackson.databind.ObjectMapper objectMapper) {
         this.repository = repository;
         this.deliveryEngine = deliveryEngine;
         this.urlValidator = urlValidator;
         this.secretEncryptor = secretEncryptor;
         this.outbox = outbox.orElse(null);
         this.clock = clock;
+        this.objectMapper = objectMapper;
     }
 
     @PostMapping("/endpoints")
@@ -171,6 +188,14 @@ public class WebhookController {
                 null,
                 null
         );
+        try {
+            if (objectMapper.writeValueAsBytes(event).length > MAX_SQS_SERIALIZED_BYTES) {
+                throw new IllegalArgumentException(
+                        "Serialized webhook event exceeds maximum allowed SQS message size of 240 KiB");
+            }
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            throw new IllegalArgumentException("Failed to serialize webhook event", e);
+        }
         WebhookEvent submitted = deliveryEngine.submit(event, idempotencyKey);
         return ResponseEntity.accepted().body(new DispatchWebhookResponse(submitted.eventId(), submitted.status()));
     }

@@ -371,10 +371,25 @@ public class WebhookDeliveryEngine implements AutoCloseable {
                 return DeliveryResult.retryScheduled(429, "Rate limit exceeded");
             }
 
-            String plaintextSecret = secretEncryptor != null
-                    ? secretEncryptor.decrypt(endpoint.signingSecret())
-                    : endpoint.signingSecret();
-            String signature = hmacSigner.sign(plaintextSecret, now, claimed.payload());
+            String signature;
+            try {
+                String plaintextSecret = secretEncryptor != null
+                        ? secretEncryptor.decrypt(endpoint.signingSecret())
+                        : endpoint.signingSecret();
+                signature = hmacSigner.sign(plaintextSecret, now, claimed.payload());
+            } catch (IllegalArgumentException | IllegalStateException e) {
+                String reason = "Credential/signing error: " + e.getMessage();
+                WebhookEvent dead = claimed.withDeadLetter(claimed.attemptCount(), reason);
+                if (!transitionWithOutbox(claimed, dead, OutboxPort.Destination.DLQ, 0)) {
+                    log.warn("Stale delivery lease for event {} (version {}); skipping crypto-error DLQ transition",
+                            claimed.eventId(), claimed.version());
+                    return DeliveryResult.deferred("Delivery lease expired");
+                }
+                dlqCounter.increment();
+                log.error("Moved webhook event {} to DLQ due to credential/signing failure: {}",
+                        claimed.eventId(), e.getMessage());
+                return DeliveryResult.deadLettered(0, reason);
+            }
 
             Map<String, String> headers = new HashMap<>();
             claimed.headers().forEach((k, v) -> {

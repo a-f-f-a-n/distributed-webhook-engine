@@ -110,9 +110,7 @@ public class WebhookProperties {
         private String encryptionKey = "dev-only-change-me-in-production";
         private int apiRequestsPerSecond = 100;
         private int apiBurstCapacity = 200;
-        private java.util.Map<String, String> apiKeys = new java.util.HashMap<>(
-                java.util.Map.of("dev-api-key", "tenant-default", "tenant-b-key", "tenant-b")
-        );
+        private java.util.Map<String, String> apiKeys = new java.util.HashMap<>();
 
         public boolean isAllowPrivateTargets() { return allowPrivateTargets; }
         public void setAllowPrivateTargets(boolean allowPrivateTargets) { this.allowPrivateTargets = allowPrivateTargets; }

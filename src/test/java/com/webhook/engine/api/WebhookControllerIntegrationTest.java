@@ -212,6 +212,19 @@ class WebhookControllerIntegrationTest {
                         .content(crlfHeaderJson))
                 .andExpect(status().isBadRequest());
 
+        // 160 KiB of quote characters passes 200 KiB raw UTF-8 check, but doubles on JSON escaping (> 240 KiB SQS cap)
+        String quoteHeavyPayload = "\"".repeat(160 * 1024);
+        String oversizedSerializedJson = objectMapper.writeValueAsString(java.util.Map.of(
+                "endpointId", endpointId,
+                "eventType", "customer.updated",
+                "payload", quoteHeavyPayload
+        ));
+        mockMvc.perform(post("/api/v1/webhooks/dispatch")
+                        .header("X-Api-Key", "dev-api-key")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(oversizedSerializedJson))
+                .andExpect(status().isBadRequest());
+
         // Disable endpoint via PATCH
         MvcResult patched = mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
                         .patch("/api/v1/endpoints/{endpointId}", endpointId)

@@ -532,4 +532,35 @@ class WebhookDeliveryEngineTest {
             t.join(5000);
         }
     }
+
+    @Test
+    void deadLettersPoisonCryptoErrorWithoutRetrying() {
+        com.webhook.engine.security.SecretEncryptor encryptor =
+                new com.webhook.engine.security.SecretEncryptor("test-encryption-key-16chars");
+        WebhookEndpoint badCryptoEp = new WebhookEndpoint(
+                "ep-bad-crypto", "tenant-1", "https://hooks.example.com/bad",
+                "enc:v1:not-valid-base64!!!", true, 10, 2, clock.instant());
+        repository.saveEndpoint(badCryptoEp);
+
+        WebhookDeliveryEngine engine = new WebhookDeliveryEngine(
+                repository, queue, (url, body, headers) -> new HttpResponse(200, null, null),
+                signer, rateLimiter, circuitBreaker, backoff,
+                new com.webhook.engine.resilience.DeficitRoundRobinScheduler<>(),
+                new com.webhook.engine.adapter.memory.InMemoryIdempotencyStoreAdapter(clock),
+                null, encryptor,
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry(),
+                3, 32, clock
+        );
+
+        WebhookEvent evt = new WebhookEvent(
+                "evt-bad-crypto", "ep-bad-crypto", "ping", "{}", Map.of(), 0,
+                DeliveryStatus.PENDING, clock.instant(), null, null);
+        repository.saveEvent(evt);
+
+        DeliveryResult result = engine.deliver(evt);
+        assertEquals(DeliveryStatus.DEAD_LETTER, result.resultingStatus());
+        assertTrue(result.shouldAcknowledge());
+        assertTrue(result.errorMessage().contains("Credential/signing error"));
+        assertEquals(DeliveryStatus.DEAD_LETTER, repository.findEventById("evt-bad-crypto").orElseThrow().status());
+    }
 }

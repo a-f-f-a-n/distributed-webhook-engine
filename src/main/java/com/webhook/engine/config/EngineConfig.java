@@ -70,8 +70,15 @@ public class EngineConfig {
             if ("dev-only-change-me-in-production".equals(key) || key == null || key.length() < 16) {
                 throw new IllegalStateException("Production profile requires a non-default webhook.security.encryption-key (>= 16 chars)");
             }
-            if (props.getSecurity().getApiKeys().containsKey("dev-api-key")) {
-                throw new IllegalStateException("Production profile must not retain default dev-api-key");
+            if (props.getSecurity().getApiKeys().isEmpty()) {
+                throw new IllegalStateException("Production profile requires at least one configured API key in webhook.security.api-keys");
+            }
+            if (props.getSecurity().getApiKeys().containsKey("dev-api-key")
+                    || props.getSecurity().getApiKeys().containsKey("tenant-b-key")) {
+                throw new IllegalStateException("Production profile must not retain default dev-api-key or tenant-b-key");
+            }
+            if (props.getSecurity().isAllowPrivateTargets()) {
+                throw new IllegalStateException("Production profile must not enable webhook.security.allow-private-targets");
             }
         }
         return new SecretEncryptor(key);
@@ -85,11 +92,17 @@ public class EngineConfig {
     @Bean
     public FilterRegistrationBean<ApiKeyAuthFilter> apiKeyAuthFilter(
             WebhookProperties props,
-            TokenBucketRateLimiter rateLimiter) {
+            TokenBucketRateLimiter rateLimiter,
+            org.springframework.core.env.Environment env) {
         var sec = props.getSecurity();
+        boolean isProd = java.util.Arrays.asList(env.getActiveProfiles()).contains("prod");
+        java.util.Map<String, String> apiKeys = sec.getApiKeys();
+        if (!isProd && apiKeys.isEmpty()) {
+            apiKeys = java.util.Map.of("dev-api-key", "tenant-default", "tenant-b-key", "tenant-b");
+        }
         FilterRegistrationBean<ApiKeyAuthFilter> reg = new FilterRegistrationBean<>();
         reg.setFilter(new ApiKeyAuthFilter(
-                sec.getApiKeys(),
+                apiKeys,
                 rateLimiter,
                 sec.getApiRequestsPerSecond(),
                 sec.getApiBurstCapacity()
