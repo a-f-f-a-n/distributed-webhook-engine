@@ -103,4 +103,34 @@ class OutboxPublisherTest {
         org.junit.jupiter.api.Assertions.assertFalse(outbox.markDead(worker1.id(), worker1.leaseToken()));
         org.junit.jupiter.api.Assertions.assertTrue(outbox.markSent(worker2.id(), worker2.leaseToken()));
     }
+
+    @Test
+    void isolatesPoisonOutboxRowAndPublishesValidRowsInSameBatch() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-03T12:00:00Z"));
+        InMemoryWebhookQueueAdapter queue = new InMemoryWebhookQueueAdapter(clock);
+        java.util.concurrent.atomic.AtomicBoolean poisonDead = new java.util.concurrent.atomic.AtomicBoolean(false);
+        com.webhook.engine.port.OutboxPort poisonPlusValidOutbox = new com.webhook.engine.port.OutboxPort() {
+            @Override public void append(Destination d, int s, WebhookEvent e) {}
+            @Override public List<OutboxEntry> claimBatch(int limit, Duration lease) {
+                return List.of(
+                        new OutboxEntry(1L, "evt-poison", Destination.MAIN, 0, null, "{corrupt-json", 0, "tok-1"),
+                        new OutboxEntry(2L, "evt-valid", Destination.MAIN, 0, new WebhookEvent(
+                                "evt-valid", "ep-1", "ping", "{}", Map.of(), 0,
+                                DeliveryStatus.PENDING, clock.instant(), null, null), null, 0, "tok-2")
+                );
+            }
+            @Override public void markSent(long outboxId) {}
+            @Override public boolean markSent(long outboxId, String leaseToken) { return outboxId == 2L; }
+            @Override public void markFailed(long outboxId, Instant nextAvailableAt) {}
+            @Override public boolean markDead(long outboxId, String leaseToken) {
+                if (outboxId == 1L) poisonDead.set(true);
+                return true;
+            }
+        };
+
+        OutboxPublisher publisher = new OutboxPublisher(poisonPlusValidOutbox, queue, clock);
+        assertEquals(1, publisher.publishPendingBatch());
+        org.junit.jupiter.api.Assertions.assertTrue(poisonDead.get());
+        assertEquals(1, queue.poll(10).size());
+    }
 }
