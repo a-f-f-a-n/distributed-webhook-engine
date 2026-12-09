@@ -32,6 +32,7 @@ public class OutboxPublisher {
     private static final Duration LEASE_DURATION = Duration.ofSeconds(30);
     private static final Duration SENT_OUTBOX_RETENTION = Duration.ofHours(24);
     private static final int DEFAULT_MAX_OUTBOX_ATTEMPTS = 10;
+    private static final int PROD_MAX_OUTBOX_ATTEMPTS = 120;
     private static final ObjectMapper DEFAULT_MAPPER = new ObjectMapper().registerModule(new JavaTimeModule());
 
     private final OutboxPort outbox;
@@ -55,7 +56,7 @@ public class OutboxPublisher {
             IdempotencyStorePort idempotencyStore,
             MeterRegistry meterRegistry,
             Clock clock) {
-        this(outbox, queue, idempotencyStore, meterRegistry, DEFAULT_MAPPER, 120, clock);
+        this(outbox, queue, idempotencyStore, meterRegistry, DEFAULT_MAPPER, PROD_MAX_OUTBOX_ATTEMPTS, clock);
     }
 
     public OutboxPublisher(

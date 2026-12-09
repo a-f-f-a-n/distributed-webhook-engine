@@ -121,7 +121,15 @@ public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort, Auto
             return httpClient.execute(post, response -> {
                 int code = response.getCode();
                 if (code >= 200 && code < 300) {
-                    post.abort();
+                    var entity = response.getEntity();
+                    if (entity != null) {
+                        long contentLength = entity.getContentLength();
+                        if (contentLength > 0 && contentLength <= 4096) {
+                            readBounded(entity.getContent(), post);
+                        } else if (contentLength != 0) {
+                            post.abort();
+                        }
+                    }
                     return new HttpResponse(code, null, null);
                 }
                 String boundedBody = response.getEntity() != null

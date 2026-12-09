@@ -35,8 +35,15 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class WebhookDeliveryEngine implements AutoCloseable {
 
@@ -62,10 +69,10 @@ public class WebhookDeliveryEngine implements AutoCloseable {
     private final DeficitRoundRobinScheduler<QueueMessage> scheduler;
     private final IdempotencyStorePort idempotencyStore;
     private final Semaphore inFlightSemaphore;
-    private final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger> inFlightPerEndpoint =
-            new java.util.concurrent.ConcurrentHashMap<>();
-    private final java.util.concurrent.ExecutorService deliveryExecutor =
-            java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
+    private final ConcurrentHashMap<String, AtomicInteger> inFlightPerEndpoint =
+            new ConcurrentHashMap<>();
+    private final ExecutorService deliveryExecutor =
+            Executors.newVirtualThreadPerTaskExecutor();
     private final OutboxPort outbox;
     private final com.webhook.engine.security.SecretEncryptor secretEncryptor;
     private static final Duration DEFAULT_DELIVERY_LEASE = Duration.ofSeconds(30);
@@ -75,8 +82,8 @@ public class WebhookDeliveryEngine implements AutoCloseable {
     private final Duration deliveryLeaseDuration;
     private final Duration maxEventAge;
     private final Clock clock;
-    private final java.util.concurrent.ConcurrentMap<String, CachedEndpoint> endpointCache =
-            new java.util.concurrent.ConcurrentHashMap<>();
+    private final ConcurrentMap<String, CachedEndpoint> endpointCache =
+            new ConcurrentHashMap<>();
 
     private record CachedEndpoint(WebhookEndpoint endpoint, Instant expiresAt) {}
 
@@ -274,7 +281,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
                         inFlightSemaphore.release();
                     }
                 });
-            } catch (java.util.concurrent.RejectedExecutionException ex) {
+            } catch (RejectedExecutionException ex) {
                 inFlightSemaphore.release();
             }
         }
@@ -314,8 +321,8 @@ public class WebhookDeliveryEngine implements AutoCloseable {
             return DeliveryResult.deferred("Not yet due for retry");
         }
 
-        java.util.concurrent.atomic.AtomicInteger endpointInFlight =
-                inFlightPerEndpoint.computeIfAbsent(current.endpointId(), k -> new java.util.concurrent.atomic.AtomicInteger(0));
+        AtomicInteger endpointInFlight =
+                inFlightPerEndpoint.computeIfAbsent(current.endpointId(), k -> new AtomicInteger(0));
         if (endpointInFlight.incrementAndGet() > MAX_IN_FLIGHT_PER_ENDPOINT) {
             endpointInFlight.decrementAndGet();
             log.debug("Endpoint {} reached per-endpoint concurrency limit ({}); deferring event {}",
@@ -336,7 +343,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
             if (!transitionWithOutbox(claimed, dead, OutboxPort.Destination.DLQ, 0)) {
                 log.warn("Stale delivery lease for event {} (version {}); skipping disabled-endpoint DLQ transition",
                         claimed.eventId(), claimed.version());
-                return DeliveryResult.deferred("Delivery lease expired");
+                return DeliveryResult.expiredLease();
             }
             dlqCounter.increment();
             return DeliveryResult.deadLettered(0, reason);
@@ -349,7 +356,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
             if (!transitionWithOutbox(claimed, dead, OutboxPort.Destination.DLQ, 0)) {
                 log.warn("Stale delivery lease for event {} (version {}); skipping max-age DLQ transition",
                         claimed.eventId(), claimed.version());
-                return DeliveryResult.deferred("Delivery lease expired");
+                return DeliveryResult.expiredLease();
             }
             dlqCounter.increment();
             return DeliveryResult.deadLettered(0, reason);
@@ -366,14 +373,14 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         try {
             if (!rateLimiter.tryAcquire(endpoint.id(), endpoint.burstCapacity(), endpoint.maxRequestsPerSecond())) {
                 rateLimitedCounter.increment();
-                long delayMillis = 1000L + java.util.concurrent.ThreadLocalRandom.current().nextLong(500);
+                long delayMillis = 1000L + ThreadLocalRandom.current().nextLong(500);
                 Duration delay = Duration.ofMillis(delayMillis);
                 int sqsDelaySeconds = (int) Math.ceil(delayMillis / 1000.0);
                 WebhookEvent rescheduled = claimed.withRetry(claimed.attemptCount(), now.plus(delay), "Rate limit exceeded");
                 if (!transitionWithOutbox(claimed, rescheduled, OutboxPort.Destination.MAIN, sqsDelaySeconds)) {
                     log.warn("Stale delivery lease for event {} (version {}); skipping rate-limit reschedule",
                             claimed.eventId(), claimed.version());
-                    return DeliveryResult.deferred("Delivery lease expired");
+                    return DeliveryResult.expiredLease();
                 }
                 return DeliveryResult.retryScheduled(429, "Rate limit exceeded");
             }
@@ -390,7 +397,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
                 if (!transitionWithOutbox(claimed, dead, OutboxPort.Destination.DLQ, 0)) {
                     log.warn("Stale delivery lease for event {} (version {}); skipping crypto-error DLQ transition",
                             claimed.eventId(), claimed.version());
-                    return DeliveryResult.deferred("Delivery lease expired");
+                    return DeliveryResult.expiredLease();
                 }
                 dlqCounter.increment();
                 log.error("Moved webhook event {} to DLQ due to credential/signing failure: {}",
@@ -436,7 +443,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
                 WebhookEvent delivered = claimed.withDelivered();
                 if (!repository.transitionWithAttempt(claimed, delivered, attempt)) {
                     log.warn("Stale delivery lease for event {} (version {}); skipping delivered transition", claimed.eventId(), claimed.version());
-                    return DeliveryResult.deferred("Delivery lease expired");
+                    return DeliveryResult.expiredLease();
                 }
                 successCounter.increment();
                 circuitBreaker.recordSuccess(endpoint.id());
@@ -449,7 +456,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
                 WebhookEvent dead = claimed.withDeadLetter(nextAttemptNumber, "Permanent failure: " + error);
                 if (!transitionWithOutbox(claimed, dead, attempt, OutboxPort.Destination.DLQ, 0)) {
                     log.warn("Stale delivery lease for event {} (version {}); skipping permanent failure transition", claimed.eventId(), claimed.version());
-                    return DeliveryResult.deferred("Delivery lease expired");
+                    return DeliveryResult.expiredLease();
                 }
                 failureCounter.increment();
                 dlqCounter.increment();
@@ -458,7 +465,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
             }
 
             DeliveryResult retryResult = scheduleRetryOrDeadLetter(claimed, response.statusCode(), error, true, attempt, null);
-            if (!"Delivery lease expired".equals(retryResult.errorMessage())) {
+            if (!retryResult.leaseExpired()) {
                 failureCounter.increment();
                 circuitBreaker.recordFailure(endpoint.id());
                 probeCompleted = true;
@@ -493,7 +500,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
             WebhookEvent dead = event.withDeadLetter(nextAttemptCount, error);
             if (!transitionWithOutbox(event, dead, attempt, OutboxPort.Destination.DLQ, 0)) {
                 log.warn("Stale delivery lease for event {} (version {}); skipping DLQ transition", event.eventId(), event.version());
-                return DeliveryResult.deferred("Delivery lease expired");
+                return DeliveryResult.expiredLease();
             }
             dlqCounter.increment();
             log.warn("Moved webhook event {} to DLQ after {} attempts: {}", event.eventId(), nextAttemptCount, error);
@@ -510,7 +517,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         WebhookEvent retryEvent = event.withRetry(nextAttemptCount, nextAttemptAt, error);
         if (!transitionWithOutbox(event, retryEvent, attempt, OutboxPort.Destination.MAIN, delaySeconds)) {
             log.warn("Stale delivery lease for event {} (version {}); skipping retry transition", event.eventId(), event.version());
-            return DeliveryResult.deferred("Delivery lease expired");
+            return DeliveryResult.expiredLease();
         }
         log.info("Scheduled retry {} for webhook event {} in {} ms: {}", nextAttemptCount, event.eventId(), delay.toMillis(), error);
         return DeliveryResult.retryScheduled(statusCode, error);
