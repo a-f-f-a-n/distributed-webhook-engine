@@ -117,4 +117,18 @@ public record WebhookEvent(
                 status, createdAt, generationStartedAt, nextAttemptAt, lastError
         );
     }
+
+    @Override
+    public String toString() {
+        return "WebhookEvent[eventId=" + eventId
+                + ", endpointId=" + endpointId
+                + ", eventType=" + eventType
+                + ", payload=[REDACTED:" + payload.length() + " chars]"
+                + ", headers=[REDACTED:" + headers.size() + " entries]"
+                + ", attemptCount=" + attemptCount
+                + ", replayGeneration=" + replayGeneration
+                + ", version=" + version
+                + ", status=" + status
+                + ", createdAt=" + createdAt + "]";
+    }
 }

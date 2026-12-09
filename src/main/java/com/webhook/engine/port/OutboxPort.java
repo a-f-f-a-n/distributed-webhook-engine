@@ -63,31 +63,20 @@ public interface OutboxPort {
         return true;
     }
 
-    default void markDead(long outboxId) {
-    }
+    void markDead(long outboxId);
 
     default boolean markDead(long outboxId, String leaseToken) {
         markDead(outboxId);
         return true;
     }
 
-    default int replayFailedOutbox() {
-        return 0;
-    }
+    int replayFailedOutbox();
 
-    default int replayFailedOutbox(String tenantId) {
-        return 0;
-    }
+    int replayFailedOutbox(String tenantId);
 
-    default long countByStatus(String status) {
-        return 0L;
-    }
+    long countByStatus(String status);
 
-    default long countByStatus(String status, String tenantId) {
-        return 0L;
-    }
+    long countByStatus(String status, String tenantId);
 
-    default int purgeSentOlderThan(Instant cutoff) {
-        return 0;
-    }
+    int purgeSentOlderThan(Instant cutoff);
 }

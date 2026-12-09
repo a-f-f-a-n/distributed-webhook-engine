@@ -109,8 +109,8 @@ class OutboxPublisherTest {
         MutableClock clock = new MutableClock(Instant.parse("2026-12-03T12:00:00Z"));
         InMemoryWebhookQueueAdapter queue = new InMemoryWebhookQueueAdapter(clock);
         java.util.concurrent.atomic.AtomicBoolean poisonDead = new java.util.concurrent.atomic.AtomicBoolean(false);
-        com.webhook.engine.port.OutboxPort poisonPlusValidOutbox = new com.webhook.engine.port.OutboxPort() {
-            @Override public void append(Destination d, int s, WebhookEvent e) {}
+        InMemoryOutboxAdapter poisonPlusValidOutbox = new InMemoryOutboxAdapter(
+                clock, new com.webhook.engine.adapter.memory.InMemoryWebhookRepositoryAdapter()) {
             @Override public List<OutboxEntry> claimBatch(int limit, Duration lease) {
                 return List.of(
                         new OutboxEntry(1L, "evt-poison", Destination.MAIN, 0, null, "{corrupt-json", 0, "tok-1"),
@@ -119,9 +119,7 @@ class OutboxPublisherTest {
                                 DeliveryStatus.PENDING, clock.instant(), null, null), null, 0, "tok-2")
                 );
             }
-            @Override public void markSent(long outboxId) {}
             @Override public boolean markSent(long outboxId, String leaseToken) { return outboxId == 2L; }
-            @Override public void markFailed(long outboxId, Instant nextAvailableAt) {}
             @Override public boolean markDead(long outboxId, String leaseToken) {
                 if (outboxId == 1L) poisonDead.set(true);
                 return true;

@@ -28,4 +28,16 @@ public record WebhookEndpoint(
             createdAt = Instant.now();
         }
     }
+
+    @Override
+    public String toString() {
+        return "WebhookEndpoint[id=" + id
+                + ", tenantId=" + tenantId
+                + ", targetUrl=" + targetUrl
+                + ", signingSecret=[REDACTED]"
+                + ", enabled=" + enabled
+                + ", maxRequestsPerSecond=" + maxRequestsPerSecond
+                + ", burstCapacity=" + burstCapacity
+                + ", createdAt=" + createdAt + "]";
+    }
 }

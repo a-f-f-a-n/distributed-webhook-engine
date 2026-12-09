@@ -407,7 +407,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
 
             Map<String, String> headers = new HashMap<>();
             claimed.headers().forEach((k, v) -> {
-                if (k != null && !k.toLowerCase().startsWith("x-webhook-")) {
+                if (!k.toLowerCase().startsWith("x-webhook-")) {
                     headers.put(k, v);
                 }
             });
@@ -551,8 +551,10 @@ public class WebhookDeliveryEngine implements AutoCloseable {
     static String computeFingerprint(String endpointId, String eventType, String payload) {
         try {
             var digest = java.security.MessageDigest.getInstance("SHA-256");
-            byte[] hash = digest.digest((endpointId + "|" + eventType + "|" + payload)
-                    .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            String canonical = endpointId.length() + ":" + endpointId + "|"
+                    + eventType.length() + ":" + eventType + "|"
+                    + payload.length() + ":" + payload;
+            byte[] hash = digest.digest(canonical.getBytes(java.nio.charset.StandardCharsets.UTF_8));
             return java.util.HexFormat.of().formatHex(hash);
         } catch (java.security.NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256 unavailable", e);

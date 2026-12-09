@@ -196,8 +196,7 @@ public class CircuitBreaker {
 
         synchronized State currentState(Instant now, Duration openDuration) {
             if (state == State.OPEN && Duration.between(openedAt, now).compareTo(openDuration) >= 0) {
-                state = State.HALF_OPEN;
-                halfOpenSuccesses = 0;
+                return State.HALF_OPEN;
             }
             return state;
         }
