@@ -262,14 +262,15 @@ public class WebhookController {
     }
 
     @PostMapping("/outbox/replay")
-    public ResponseEntity<Map<String, Object>> replayFailedOutbox(HttpServletRequest httpRequest) {
+    public ResponseEntity<com.webhook.engine.api.dto.OutboxReplayResponse> replayFailedOutbox(
+            HttpServletRequest httpRequest) {
         String tenantId = requireTenant(httpRequest);
         if (outbox == null) {
-            return ResponseEntity.ok(Map.of("replayed", 0, "failedRemaining", 0L));
+            return ResponseEntity.ok(new com.webhook.engine.api.dto.OutboxReplayResponse(0, 0L));
         }
         int replayed = outbox.replayFailedOutbox(tenantId);
         long failedRemaining = outbox.countByStatus("FAILED", tenantId);
-        return ResponseEntity.ok(Map.of("replayed", replayed, "failedRemaining", failedRemaining));
+        return ResponseEntity.ok(new com.webhook.engine.api.dto.OutboxReplayResponse(replayed, failedRemaining));
     }
 
     private String requireTenant(HttpServletRequest request) {

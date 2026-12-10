@@ -212,6 +212,11 @@ class WebhookControllerIntegrationTest {
                 .andReturn();
         assertEquals(0, objectMapper.readTree(tenantBReplay.getResponse().getContentAsString()).get("replayed").asInt());
 
+        // Malformed multipart Content-Type without boundary -> 400 Bad Request (not 500)
+        assertEquals(400, new GlobalExceptionHandler()
+                .handleMultipartError(new org.springframework.web.multipart.MultipartException("Missing boundary"))
+                .getStatusCode().value());
+
         // Cross-tenant dispatch returns 404 (no endpoint existence oracle)
         mockMvc.perform(post("/api/v1/webhooks/dispatch")
                         .header("X-Api-Key", "tenant-b-key")
