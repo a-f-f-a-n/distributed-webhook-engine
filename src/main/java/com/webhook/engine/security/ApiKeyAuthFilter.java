@@ -5,9 +5,14 @@ import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.http.HttpStatus;
 import org.springframework.web.filter.OncePerRequestFilter;
+import org.springframework.web.util.UrlPathHelper;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -20,7 +25,9 @@ public class ApiKeyAuthFilter extends OncePerRequestFilter {
     public static final String HEADER_API_KEY = "X-Api-Key";
     public static final String ATTR_TENANT_ID = "authenticatedTenantId";
 
-    private final Map<String, String> apiKeysToTenants;
+    private record KeyEntry(byte[] keyBytes, String tenantId) {}
+
+    private final List<KeyEntry> apiKeyEntries;
     private final RateLimiter apiRateLimiter;
     private final int apiRequestsPerSecond;
     private final int apiBurstCapacity;
@@ -30,16 +37,25 @@ public class ApiKeyAuthFilter extends OncePerRequestFilter {
             RateLimiter apiRateLimiter,
             int apiRequestsPerSecond,
             int apiBurstCapacity) {
-        this.apiKeysToTenants = Objects.requireNonNull(apiKeysToTenants);
-        this.apiRateLimiter = Objects.requireNonNull(apiRateLimiter);
+        Objects.requireNonNull(apiKeysToTenants, "apiKeysToTenants must not be null");
+        this.apiRateLimiter = Objects.requireNonNull(apiRateLimiter, "apiRateLimiter must not be null");
+        if (apiRequestsPerSecond <= 0) {
+            throw new IllegalArgumentException("apiRequestsPerSecond must be > 0");
+        }
+        if (apiBurstCapacity <= 0) {
+            throw new IllegalArgumentException("apiBurstCapacity must be > 0");
+        }
+        this.apiKeyEntries = apiKeysToTenants.entrySet().stream()
+                .map(e -> new KeyEntry(e.getKey().getBytes(StandardCharsets.UTF_8), e.getValue()))
+                .toList();
         this.apiRequestsPerSecond = apiRequestsPerSecond;
         this.apiBurstCapacity = apiBurstCapacity;
     }
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-        String path = request.getRequestURI();
-        return !path.startsWith("/api/v1");
+        String path = UrlPathHelper.defaultInstance.getPathWithinApplication(request);
+        return !(path.equals("/api/v1") || path.startsWith("/api/v1/"));
     }
 
     @Override
@@ -50,16 +66,12 @@ public class ApiKeyAuthFilter extends OncePerRequestFilter {
         String apiKey = request.getHeader(HEADER_API_KEY);
         String tenantId = resolveTenantConstantTime(apiKey);
         if (tenantId == null) {
-            response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
-            response.setContentType("application/json");
-            response.getWriter().write("{\"error\":\"Missing or invalid X-Api-Key\"}");
+            writeJsonError(response, HttpServletResponse.SC_UNAUTHORIZED, "Missing or invalid X-Api-Key");
             return;
         }
 
         if (!apiRateLimiter.tryAcquire("api:" + tenantId, apiBurstCapacity, apiRequestsPerSecond)) {
-            response.setStatus(429);
-            response.setContentType("application/json");
-            response.getWriter().write("{\"error\":\"API rate limit exceeded\"}");
+            writeJsonError(response, HttpStatus.TOO_MANY_REQUESTS.value(), "API rate limit exceeded");
             return;
         }
 
@@ -67,16 +79,21 @@ public class ApiKeyAuthFilter extends OncePerRequestFilter {
         filterChain.doFilter(request, response);
     }
 
+    private static void writeJsonError(HttpServletResponse response, int status, String message) throws IOException {
+        response.setStatus(status);
+        response.setContentType("application/json");
+        response.getWriter().write("{\"error\":\"" + message + "\"}");
+    }
+
     private String resolveTenantConstantTime(String providedKey) {
         if (providedKey == null || providedKey.isEmpty()) {
             return null;
         }
-        byte[] providedBytes = providedKey.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] providedBytes = providedKey.getBytes(StandardCharsets.UTF_8);
         String matchedTenant = null;
-        for (Map.Entry<String, String> entry : apiKeysToTenants.entrySet()) {
-            byte[] expectedBytes = entry.getKey().getBytes(java.nio.charset.StandardCharsets.UTF_8);
-            if (java.security.MessageDigest.isEqual(expectedBytes, providedBytes)) {
-                matchedTenant = entry.getValue();
+        for (KeyEntry entry : apiKeyEntries) {
+            if (MessageDigest.isEqual(entry.keyBytes(), providedBytes)) {
+                matchedTenant = entry.tenantId();
             }
         }
         return matchedTenant;
