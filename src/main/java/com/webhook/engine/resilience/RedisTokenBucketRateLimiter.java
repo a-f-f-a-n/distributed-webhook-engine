@@ -27,22 +27,20 @@ public class RedisTokenBucketRateLimiter implements RateLimiter {
             local data = redis.call('HMGET', key, 'tokens', 'ts')
             local tokens = tonumber(data[1])
             local ts = tonumber(data[2])
-            if tokens == nil then
+            if tokens == nil or ts == nil then
               tokens = capacity
               ts = now
             else
               local elapsed = math.max(0, now - ts) / 1000.0
               tokens = math.min(capacity, tokens + elapsed * refill)
-              ts = now
+              ts = math.max(ts, now)
             end
             if tokens >= 1.0 then
               tokens = tokens - 1.0
-              redis.call('HMSET', key, 'tokens', tostring(tokens), 'ts', tostring(ts))
+              redis.call('HSET', key, 'tokens', tostring(tokens), 'ts', tostring(ts))
               redis.call('EXPIRE', key, ttl)
               return 1
             else
-              redis.call('HMSET', key, 'tokens', tostring(tokens), 'ts', tostring(ts))
-              redis.call('EXPIRE', key, ttl)
               return 0
             end
             """, Long.class);
@@ -59,14 +57,9 @@ public class RedisTokenBucketRateLimiter implements RateLimiter {
 
     @Override
     public boolean tryAcquire(String key, int capacity, double refillPerSecond) {
-        Objects.requireNonNull(key, "key must not be null");
-        if (capacity <= 0) {
-            throw new IllegalArgumentException("capacity must be > 0");
-        }
-        if (refillPerSecond <= 0.0) {
-            throw new IllegalArgumentException("refillPerSecond must be > 0");
-        }
-        long ttlSeconds = Math.max(60L, (long) Math.ceil(capacity / refillPerSecond) * 2L);
+        RateLimiter.validateArgs(key, capacity, refillPerSecond);
+        double rawTtl = Math.ceil(capacity / refillPerSecond) * 2.0;
+        long ttlSeconds = Math.max(60L, Math.min(31_536_000L, (long) Math.min(rawTtl, 31_536_000.0)));
         try {
             Long allowed = redisTemplate.execute(
                     TOKEN_BUCKET_SCRIPT,
@@ -76,7 +69,11 @@ public class RedisTokenBucketRateLimiter implements RateLimiter {
                     Long.toString(clock.millis()),
                     Long.toString(ttlSeconds)
             );
-            return allowed != null && allowed == 1L;
+            if (allowed == null) {
+                log.warn("Redis rate limiter returned null for key {}; falling back to local bucket", key);
+                return localFallback.tryAcquire(key, capacity, refillPerSecond);
+            }
+            return allowed == 1L;
         } catch (RuntimeException ex) {
             log.warn("Redis rate limiter error for key {}; falling back to local bucket: {}", key, ex.getMessage());
             return localFallback.tryAcquire(key, capacity, refillPerSecond);

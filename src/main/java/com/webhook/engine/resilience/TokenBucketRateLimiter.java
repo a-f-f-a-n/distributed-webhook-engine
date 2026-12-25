@@ -26,27 +26,33 @@ public class TokenBucketRateLimiter implements RateLimiter {
 
     @Override
     public boolean tryAcquire(String key, int capacity, double refillPerSecond) {
-        Objects.requireNonNull(key, "key must not be null");
-        if (capacity <= 0) {
-            throw new IllegalArgumentException("capacity must be > 0");
-        }
-        if (refillPerSecond <= 0.0) {
-            throw new IllegalArgumentException("refillPerSecond must be > 0");
-        }
+        RateLimiter.validateArgs(key, capacity, refillPerSecond);
         long nowMillis = clock.millis();
-        if (buckets.size() >= MAX_TRACKED_BUCKETS) {
-            buckets.entrySet().removeIf(e -> e.getValue().isIdleSince(nowMillis - IDLE_EVICT_MS));
-        }
-        Bucket bucket = buckets.computeIfAbsent(key, k -> new Bucket(capacity, nowMillis));
-        return bucket.tryConsume(capacity, refillPerSecond, nowMillis);
+        evictIfOversized(nowMillis);
+        final boolean[] acquired = new boolean[1];
+        buckets.compute(key, (k, existing) -> {
+            Bucket bucket = existing != null ? existing : new Bucket(capacity, nowMillis);
+            acquired[0] = bucket.tryConsume(capacity, refillPerSecond, nowMillis);
+            return bucket;
+        });
+        return acquired[0];
     }
 
-    public double availableTokens(String key, int capacity, double refillPerSecond) {
-        Bucket bucket = buckets.get(key);
-        if (bucket == null) {
-            return capacity;
+    private void evictIfOversized(long nowMillis) {
+        if (buckets.size() < MAX_TRACKED_BUCKETS) {
+            return;
         }
-        return bucket.peekTokens(capacity, refillPerSecond, clock.millis());
+        long cutoff = nowMillis - IDLE_EVICT_MS;
+        buckets.entrySet().removeIf(e -> e.getValue().isIdleSince(cutoff));
+        if (buckets.size() >= MAX_TRACKED_BUCKETS) {
+            int toRemove = buckets.size() - MAX_TRACKED_BUCKETS + 1;
+            var it = buckets.keySet().iterator();
+            while (it.hasNext() && toRemove > 0) {
+                it.next();
+                it.remove();
+                toRemove--;
+            }
+        }
     }
 
     private static final class Bucket {
@@ -69,11 +75,6 @@ public class TokenBucketRateLimiter implements RateLimiter {
                 return true;
             }
             return false;
-        }
-
-        synchronized double peekTokens(int capacity, double refillPerSecond, long nowMillis) {
-            refill(capacity, refillPerSecond, nowMillis);
-            return tokens;
         }
 
         private void refill(int capacity, double refillPerSecond, long nowMillis) {
