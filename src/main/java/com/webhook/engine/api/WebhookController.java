@@ -1,9 +1,12 @@
 package com.webhook.engine.api;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.webhook.engine.api.dto.CreateEndpointRequest;
 import com.webhook.engine.api.dto.DispatchWebhookRequest;
 import com.webhook.engine.api.dto.DispatchWebhookResponse;
 import com.webhook.engine.api.dto.EndpointResponse;
+import com.webhook.engine.api.dto.OutboxReplayResponse;
 import com.webhook.engine.domain.DeliveryAttempt;
 import com.webhook.engine.domain.DeliveryStatus;
 import com.webhook.engine.domain.WebhookEndpoint;
@@ -19,6 +22,7 @@ import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -28,10 +32,13 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 
-import java.time.Instant;
+import java.nio.charset.StandardCharsets;
+import java.time.Clock;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
-import java.util.Optional;
+import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 
 @RestController
@@ -40,45 +47,35 @@ public class WebhookController {
 
     private static final int MAX_HEADER_KEY_LENGTH = 128;
     private static final int MAX_HEADER_VALUE_LENGTH = 2048;
+    private static final int MAX_IDEMPOTENCY_KEY_LENGTH = 128;
     private static final int MAX_SERIALIZED_UTF8_BYTES = 200 * 1024;
     private static final int MAX_SQS_SERIALIZED_BYTES = 240 * 1024;
+    private static final Set<String> RESTRICTED_HEADERS = Set.of(
+            "host", "content-length", "transfer-encoding", "connection");
 
     private final WebhookRepositoryPort repository;
     private final WebhookDeliveryEngine deliveryEngine;
     private final UrlValidator urlValidator;
     private final SecretEncryptor secretEncryptor;
     private final OutboxPort outbox;
-    private final java.time.Clock clock;
-    private final com.fasterxml.jackson.databind.ObjectMapper objectMapper;
+    private final Clock clock;
+    private final ObjectMapper objectMapper;
 
     public WebhookController(
             WebhookRepositoryPort repository,
             WebhookDeliveryEngine deliveryEngine,
             UrlValidator urlValidator,
             SecretEncryptor secretEncryptor,
-            Optional<OutboxPort> outbox,
-            java.time.Clock clock) {
-        this(repository, deliveryEngine, urlValidator, secretEncryptor, outbox, clock,
-                new com.fasterxml.jackson.databind.ObjectMapper()
-                        .registerModule(new com.fasterxml.jackson.datatype.jsr310.JavaTimeModule()));
-    }
-
-    @org.springframework.beans.factory.annotation.Autowired
-    public WebhookController(
-            WebhookRepositoryPort repository,
-            WebhookDeliveryEngine deliveryEngine,
-            UrlValidator urlValidator,
-            SecretEncryptor secretEncryptor,
-            Optional<OutboxPort> outbox,
-            java.time.Clock clock,
-            com.fasterxml.jackson.databind.ObjectMapper objectMapper) {
-        this.repository = repository;
-        this.deliveryEngine = deliveryEngine;
-        this.urlValidator = urlValidator;
-        this.secretEncryptor = secretEncryptor;
-        this.outbox = outbox.orElse(null);
-        this.clock = clock;
-        this.objectMapper = objectMapper;
+            OutboxPort outbox,
+            Clock clock,
+            ObjectMapper objectMapper) {
+        this.repository = Objects.requireNonNull(repository);
+        this.deliveryEngine = Objects.requireNonNull(deliveryEngine);
+        this.urlValidator = Objects.requireNonNull(urlValidator);
+        this.secretEncryptor = Objects.requireNonNull(secretEncryptor);
+        this.outbox = Objects.requireNonNull(outbox);
+        this.clock = Objects.requireNonNull(clock);
+        this.objectMapper = Objects.requireNonNull(objectMapper);
     }
 
     @PostMapping("/endpoints")
@@ -107,25 +104,17 @@ public class WebhookController {
             @PathVariable String endpointId,
             HttpServletRequest httpRequest) {
         String tenantId = requireTenant(httpRequest);
-        WebhookEndpoint endpoint = repository.findEndpointById(endpointId)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Endpoint not found"));
-        if (!tenantId.equals(endpoint.tenantId())) {
-            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Access denied");
-        }
+        WebhookEndpoint endpoint = requireOwnedEndpoint(tenantId, endpointId);
         return ResponseEntity.ok(EndpointResponse.from(endpoint));
     }
 
-    @org.springframework.web.bind.annotation.PatchMapping("/endpoints/{endpointId}")
+    @PatchMapping("/endpoints/{endpointId}")
     public ResponseEntity<EndpointResponse> updateEndpointStatus(
             @PathVariable String endpointId,
             @RequestParam("enabled") boolean enabled,
             HttpServletRequest httpRequest) {
         String tenantId = requireTenant(httpRequest);
-        WebhookEndpoint existing = repository.findEndpointById(endpointId)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Endpoint not found"));
-        if (!tenantId.equals(existing.tenantId())) {
-            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Access denied");
-        }
+        WebhookEndpoint existing = requireOwnedEndpoint(tenantId, endpointId);
         WebhookEndpoint updated = new WebhookEndpoint(
                 existing.id(),
                 existing.tenantId(),
@@ -147,6 +136,7 @@ public class WebhookController {
             @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
             HttpServletRequest httpRequest) {
         String tenantId = requireTenant(httpRequest);
+        String normalizedIdempotencyKey = normalizeAndValidateIdempotencyKey(idempotencyKey);
         WebhookEndpoint endpoint = repository.findEndpointById(request.endpointId())
                 .filter(ep -> tenantId.equals(ep.tenantId()))
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Endpoint not found"));
@@ -154,22 +144,23 @@ public class WebhookController {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Endpoint is disabled");
         }
 
-        int totalUtf8Bytes = request.payload().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+        int totalUtf8Bytes = request.payload().getBytes(StandardCharsets.UTF_8).length;
         if (request.headers() != null) {
             for (Map.Entry<String, String> entry : request.headers().entrySet()) {
                 String key = entry.getKey();
                 String val = entry.getValue();
-                if (key == null || key.isBlank() || key.length() > MAX_HEADER_KEY_LENGTH || containsControlChars(key)) {
+                if (!isValidHeaderName(key)) {
                     throw new IllegalArgumentException("Invalid header key");
                 }
-                if (key.toLowerCase().startsWith("x-webhook-")) {
-                    throw new IllegalArgumentException("Reserved header prefix X-Webhook- is not allowed");
+                String lowerKey = key.toLowerCase(Locale.ROOT);
+                if (lowerKey.startsWith("x-webhook-") || RESTRICTED_HEADERS.contains(lowerKey)) {
+                    throw new IllegalArgumentException("Header name is reserved or not allowed: " + key);
                 }
                 if (val == null || val.length() > MAX_HEADER_VALUE_LENGTH || containsControlChars(val)) {
                     throw new IllegalArgumentException("Invalid header value for key: " + key);
                 }
-                totalUtf8Bytes += key.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
-                        + val.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+                totalUtf8Bytes += key.getBytes(StandardCharsets.UTF_8).length
+                        + val.getBytes(StandardCharsets.UTF_8).length;
             }
         }
         if (totalUtf8Bytes > MAX_SERIALIZED_UTF8_BYTES) {
@@ -193,11 +184,38 @@ public class WebhookController {
                 throw new IllegalArgumentException(
                         "Serialized webhook event exceeds maximum allowed SQS message size of 240 KiB");
             }
-        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
-            throw new IllegalArgumentException("Failed to serialize webhook event", e);
+        } catch (JsonProcessingException e) {
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "Failed to serialize webhook event", e);
         }
-        WebhookEvent submitted = deliveryEngine.submit(event, idempotencyKey);
+        WebhookEvent submitted = deliveryEngine.submit(event, normalizedIdempotencyKey);
         return ResponseEntity.accepted().body(new DispatchWebhookResponse(submitted.eventId(), submitted.status()));
+    }
+
+    private static String normalizeAndValidateIdempotencyKey(String idempotencyKey) {
+        if (idempotencyKey == null) {
+            return null;
+        }
+        String trimmed = idempotencyKey.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        if (trimmed.length() > MAX_IDEMPOTENCY_KEY_LENGTH || containsControlChars(trimmed)) {
+            throw new IllegalArgumentException("Invalid Idempotency-Key header");
+        }
+        return trimmed;
+    }
+
+    private static boolean isValidHeaderName(String key) {
+        if (key == null || key.isEmpty() || key.length() > MAX_HEADER_KEY_LENGTH) {
+            return false;
+        }
+        for (int i = 0; i < key.length(); i++) {
+            char c = key.charAt(i);
+            if (c <= 0x20 || c >= 0x7F || c == ':') {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean containsControlChars(String s) {
@@ -215,9 +233,7 @@ public class WebhookController {
             @PathVariable String eventId,
             HttpServletRequest httpRequest) {
         String tenantId = requireTenant(httpRequest);
-        WebhookEvent event = repository.findEventById(eventId)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Event not found"));
-        enforceEventOwnership(tenantId, event);
+        WebhookEvent event = requireOwnedEvent(tenantId, eventId);
         return ResponseEntity.ok(event);
     }
 
@@ -226,9 +242,7 @@ public class WebhookController {
             @PathVariable String eventId,
             HttpServletRequest httpRequest) {
         String tenantId = requireTenant(httpRequest);
-        WebhookEvent event = repository.findEventById(eventId)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Event not found"));
-        enforceEventOwnership(tenantId, event);
+        requireOwnedEvent(tenantId, eventId);
         return repository.findAttemptsByEventId(eventId);
     }
 
@@ -237,23 +251,17 @@ public class WebhookController {
             @RequestParam(value = "endpointId", required = false) String endpointId,
             HttpServletRequest httpRequest) {
         String tenantId = requireTenant(httpRequest);
-        if (endpointId != null && !endpointId.isBlank()) {
-            WebhookEndpoint endpoint = repository.findEndpointById(endpointId)
-                    .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Endpoint not found"));
-            if (!tenantId.equals(endpoint.tenantId())) {
-                throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Access denied");
-            }
+        String normalizedEndpointId = (endpointId != null && !endpointId.isBlank()) ? endpointId : null;
+        if (normalizedEndpointId != null) {
+            requireOwnedEndpoint(tenantId, normalizedEndpointId);
         }
-        int replayed = deliveryEngine.replayDeadLettersForTenant(tenantId, endpointId);
+        int replayed = deliveryEngine.replayDeadLettersForTenant(tenantId, normalizedEndpointId);
         return ResponseEntity.ok(Map.of("replayedCount", replayed));
     }
 
     @GetMapping("/outbox/stats")
     public ResponseEntity<Map<String, Long>> outboxStats(HttpServletRequest httpRequest) {
         String tenantId = requireTenant(httpRequest);
-        if (outbox == null) {
-            return ResponseEntity.ok(Map.of("pending", 0L, "failed", 0L, "sent", 0L));
-        }
         return ResponseEntity.ok(Map.of(
                 "pending", outbox.countByStatus("PENDING", tenantId),
                 "failed", outbox.countByStatus("FAILED", tenantId),
@@ -262,15 +270,11 @@ public class WebhookController {
     }
 
     @PostMapping("/outbox/replay")
-    public ResponseEntity<com.webhook.engine.api.dto.OutboxReplayResponse> replayFailedOutbox(
-            HttpServletRequest httpRequest) {
+    public ResponseEntity<OutboxReplayResponse> replayFailedOutbox(HttpServletRequest httpRequest) {
         String tenantId = requireTenant(httpRequest);
-        if (outbox == null) {
-            return ResponseEntity.ok(new com.webhook.engine.api.dto.OutboxReplayResponse(0, 0L));
-        }
         int replayed = outbox.replayFailedOutbox(tenantId);
         long failedRemaining = outbox.countByStatus("FAILED", tenantId);
-        return ResponseEntity.ok(new com.webhook.engine.api.dto.OutboxReplayResponse(replayed, failedRemaining));
+        return ResponseEntity.ok(new OutboxReplayResponse(replayed, failedRemaining));
     }
 
     private String requireTenant(HttpServletRequest request) {
@@ -281,11 +285,19 @@ public class WebhookController {
         throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Authentication required");
     }
 
-    private void enforceEventOwnership(String tenantId, WebhookEvent event) {
-        WebhookEndpoint endpoint = repository.findEndpointById(event.endpointId())
+    private WebhookEndpoint requireOwnedEndpoint(String tenantId, String endpointId) {
+        WebhookEndpoint endpoint = repository.findEndpointById(endpointId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Endpoint not found"));
         if (!tenantId.equals(endpoint.tenantId())) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Access denied");
         }
+        return endpoint;
+    }
+
+    private WebhookEvent requireOwnedEvent(String tenantId, String eventId) {
+        WebhookEvent event = repository.findEventById(eventId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Event not found"));
+        requireOwnedEndpoint(tenantId, event.endpointId());
+        return event;
     }
 }
