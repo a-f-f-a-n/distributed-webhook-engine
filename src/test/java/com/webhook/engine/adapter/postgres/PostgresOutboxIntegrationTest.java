@@ -1,6 +1,8 @@
 package com.webhook.engine.adapter.postgres;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.webhook.engine.domain.DeliveryAttempt;
 import com.webhook.engine.domain.DeliveryStatus;
 import com.webhook.engine.domain.WebhookEndpoint;
 import com.webhook.engine.domain.WebhookEvent;
@@ -11,14 +13,15 @@ import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -34,19 +37,20 @@ class PostgresOutboxIntegrationTest {
             .withUsername("webhook")
             .withPassword("webhook");
 
+    private static DriverManagerDataSource dataSource;
     private static PostgresWebhookRepositoryAdapter adapter;
     private static MutableClock clock;
 
     @BeforeAll
     static void initDatabase() {
-        DriverManagerDataSource ds = new DriverManagerDataSource(
+        dataSource = new DriverManagerDataSource(
                 POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-        Flyway.configure().dataSource(ds).locations("classpath:db/migration").load().migrate();
+        Flyway.configure().dataSource(dataSource).locations("classpath:db/migration").load().migrate();
 
         clock = new MutableClock(Instant.parse("2026-12-03T12:00:00Z"));
         adapter = new PostgresWebhookRepositoryAdapter(
-                new JdbcTemplate(ds),
-                new ObjectMapper().registerModule(new com.fasterxml.jackson.datatype.jsr310.JavaTimeModule()),
+                new JdbcTemplate(dataSource),
+                new ObjectMapper().registerModule(new JavaTimeModule()),
                 clock
         );
     }
@@ -116,21 +120,13 @@ class PostgresOutboxIntegrationTest {
 
     @Test
     void rollsBackIdempotencyEventAndOutboxTogetherOnFailure() {
-        DriverManagerDataSource ds = new DriverManagerDataSource(
-                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-        var txTemplate = new org.springframework.transaction.support.TransactionTemplate(
-                new org.springframework.jdbc.datasource.DataSourceTransactionManager(ds));
-        var txAdapter = new PostgresWebhookRepositoryAdapter(
-                new org.springframework.jdbc.core.JdbcTemplate(ds),
-                new ObjectMapper().registerModule(new com.fasterxml.jackson.datatype.jsr310.JavaTimeModule()),
-                clock
-        );
+        var txTemplate = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
 
         WebhookEndpoint ep = new WebhookEndpoint(
                 "pg-ep-rb", "tenant-rb", "https://example.com/rb", "enc:v1:secret",
                 true, 10, 20, clock.instant()
         );
-        txAdapter.saveEndpoint(ep);
+        adapter.saveEndpoint(ep);
 
         WebhookEvent rbEvent = new WebhookEvent(
                 "pg-evt-rb", "pg-ep-rb", "order.created", "{}", Map.of(), 0,
@@ -139,45 +135,50 @@ class PostgresOutboxIntegrationTest {
 
         try {
             txTemplate.executeWithoutResult(status -> {
-                txAdapter.ingestAtomically(rbEvent, "tenant-rb", "rb-key", "fp-rb", Duration.ofHours(1), txAdapter, txAdapter);
+                adapter.ingestAtomically(rbEvent, "tenant-rb", "rb-key", "fp-rb", Duration.ofHours(1), adapter, adapter);
                 throw new RuntimeException("simulated failure after ingest");
             });
         } catch (RuntimeException ignored) {
         }
 
         // Neither event nor idempotency key was persisted
-        assertTrue(txAdapter.findEventById("pg-evt-rb").isEmpty());
+        assertTrue(adapter.findEventById("pg-evt-rb").isEmpty());
         assertEquals(Outcome.ACQUIRED,
-                txAdapter.tryAcquire("tenant-rb", "rb-key", "fp-DIFFERENT", "pg-evt-rb-2", Duration.ofHours(1)).outcome());
+                adapter.tryAcquire("tenant-rb", "rb-key", "fp-DIFFERENT", "pg-evt-rb-2", Duration.ofHours(1)).outcome());
 
         // Atomic transition + attempt + outbox rollback
         WebhookEvent saved = new WebhookEvent(
                 "pg-evt-tx-attempt", "pg-ep-rb", "order.created", "{}", Map.of(), 0,
                 DeliveryStatus.PENDING, clock.instant(), null, null
         );
-        txAdapter.saveEvent(saved);
+        adapter.saveEvent(saved);
         WebhookEvent retried = saved.withRetry(1, clock.instant().plusSeconds(10), "503");
-        var attempt = new com.webhook.engine.domain.DeliveryAttempt(
+        var attempt = new DeliveryAttempt(
                 "pg-evt-tx-attempt", 0, 1, 503, false, "HTTP 503", Duration.ofMillis(12), clock.instant()
         );
         try {
             txTemplate.executeWithoutResult(status -> {
-                txAdapter.transitionAndOutbox(saved, retried, attempt, Destination.MAIN, 10, txAdapter);
+                adapter.transitionAndOutbox(saved, retried, attempt, Destination.MAIN, 10, adapter);
                 throw new RuntimeException("simulated failure after transitionWithAttempt");
             });
         } catch (RuntimeException ignored) {
         }
-        assertEquals(DeliveryStatus.PENDING, txAdapter.findEventById("pg-evt-tx-attempt").orElseThrow().status());
-        assertTrue(txAdapter.findAttemptsByEventId("pg-evt-tx-attempt").isEmpty());
+        assertEquals(DeliveryStatus.PENDING, adapter.findEventById("pg-evt-tx-attempt").orElseThrow().status());
+        assertTrue(adapter.findAttemptsByEventId("pg-evt-tx-attempt").isEmpty());
 
         // Tenant-scoped DLQ query & retention pruning
         WebhookEvent deadEvt = saved.withDeadLetter(1, "HTTP 500");
-        assertTrue(txAdapter.transitionEventState(saved, deadEvt));
-        assertEquals(1, txAdapter.findDeadLettersForTenant("tenant-rb", null, 100).size());
-        assertTrue(txAdapter.findDeadLettersForTenant("tenant-other", null, 100).isEmpty());
+        assertTrue(adapter.transitionEventState(saved, deadEvt));
+        assertEquals(1, adapter.findDeadLettersForTenant("tenant-rb", null, 100).size());
+        assertTrue(adapter.findDeadLettersForTenant("tenant-other", null, 100).isEmpty());
+
+        adapter.append(Destination.MAIN, 0, deadEvt);
+        var toPurge = adapter.claimBatch(10, Duration.ofSeconds(30));
+        assertFalse(toPurge.isEmpty());
+        assertTrue(adapter.markSent(toPurge.getFirst().id(), toPurge.getFirst().leaseToken()));
 
         clock.advance(Duration.ofHours(25));
-        assertTrue(txAdapter.purgeSentOlderThan(clock.instant().minus(Duration.ofHours(24))) >= 1);
-        assertTrue(txAdapter.purgeExpired() >= 1);
+        assertTrue(adapter.purgeSentOlderThan(clock.instant().minus(Duration.ofHours(24))) >= 1);
+        assertTrue(adapter.purgeExpired() >= 1);
     }
 }
