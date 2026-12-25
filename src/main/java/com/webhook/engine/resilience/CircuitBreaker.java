@@ -45,7 +45,7 @@ public class CircuitBreaker {
         if (windowSize <= 0) {
             throw new IllegalArgumentException("windowSize must be > 0");
         }
-        if (failureRateThreshold <= 0.0 || failureRateThreshold > 1.0) {
+        if (Double.isNaN(failureRateThreshold) || failureRateThreshold <= 0.0 || failureRateThreshold > 1.0) {
             throw new IllegalArgumentException("failureRateThreshold must be in (0.0, 1.0]");
         }
         if (minimumCalls <= 0 || minimumCalls > windowSize) {
@@ -67,6 +67,8 @@ public class CircuitBreaker {
     }
 
     private static final int MAX_TRACKED_CIRCUITS = 10_000;
+    private static final Duration IDLE_EVICT_DURATION = Duration.ofMinutes(15);
+    private final ThreadLocal<Long> currentThreadProbeGeneration = new ThreadLocal<>();
 
     public Duration getOpenDuration() {
         return openDuration;
@@ -74,29 +76,64 @@ public class CircuitBreaker {
 
     public boolean allowRequest(String key) {
         Objects.requireNonNull(key, "key must not be null");
-        evictIfOversized();
-        return circuits.computeIfAbsent(key, k -> new EndpointCircuit(windowSize))
-                .allow(clock.instant(), openDuration);
+        Instant now = clock.instant();
+        evictIfOversized(now);
+        final boolean[] allowed = new boolean[1];
+        final long[] probeGen = {-1L};
+        circuits.compute(key, (k, existing) -> {
+            EndpointCircuit c = existing != null ? existing : new EndpointCircuit(windowSize, now);
+            allowed[0] = c.allow(now, openDuration);
+            if (allowed[0] && c.state == State.HALF_OPEN) {
+                probeGen[0] = c.probeGeneration;
+            }
+            return c;
+        });
+        if (probeGen[0] >= 0) {
+            currentThreadProbeGeneration.set(probeGen[0]);
+        } else if (allowed[0]) {
+            currentThreadProbeGeneration.set(-1L);
+        }
+        return allowed[0];
     }
 
     public void recordSuccess(String key) {
         Objects.requireNonNull(key, "key must not be null");
-        circuits.computeIfAbsent(key, k -> new EndpointCircuit(windowSize))
-                .onSuccess(halfOpenSuccessThreshold);
+        Instant now = clock.instant();
+        Long probeGen = currentThreadProbeGeneration.get();
+        evictIfOversized(now);
+        final boolean[] closed = new boolean[1];
+        circuits.compute(key, (k, existing) -> {
+            EndpointCircuit c = existing != null ? existing : new EndpointCircuit(windowSize, now);
+            c.onSuccess(halfOpenSuccessThreshold, now, probeGen);
+            closed[0] = c.state == State.CLOSED;
+            return c;
+        });
+        if (closed[0]) {
+            currentThreadProbeGeneration.remove();
+        }
     }
 
     public void recordFailure(String key) {
         Objects.requireNonNull(key, "key must not be null");
-        circuits.computeIfAbsent(key, k -> new EndpointCircuit(windowSize))
-                .onFailure(minimumCalls, failureRateThreshold, clock.instant());
+        Instant now = clock.instant();
+        Long probeGen = currentThreadProbeGeneration.get();
+        currentThreadProbeGeneration.remove();
+        evictIfOversized(now);
+        circuits.compute(key, (k, existing) -> {
+            EndpointCircuit c = existing != null ? existing : new EndpointCircuit(windowSize, now);
+            c.onFailure(minimumCalls, failureRateThreshold, now, probeGen);
+            return c;
+        });
     }
 
     public void releaseProbe(String key) {
         Objects.requireNonNull(key, "key must not be null");
-        EndpointCircuit circuit = circuits.get(key);
-        if (circuit != null) {
-            circuit.releaseHalfOpenProbe();
-        }
+        Long probeGen = currentThreadProbeGeneration.get();
+        currentThreadProbeGeneration.remove();
+        circuits.computeIfPresent(key, (k, circuit) -> {
+            circuit.releaseHalfOpenProbe(probeGen);
+            return circuit;
+        });
     }
 
     public State getState(String key) {
@@ -112,9 +149,21 @@ public class CircuitBreaker {
         return circuit == null ? 0.0 : circuit.failureRate();
     }
 
-    private void evictIfOversized() {
+    private void evictIfOversized(Instant now) {
+        if (circuits.size() < MAX_TRACKED_CIRCUITS) {
+            return;
+        }
+        Instant idleCutoff = now.minus(IDLE_EVICT_DURATION);
+        circuits.entrySet().removeIf(e -> e.getValue().isIdleSince(idleCutoff));
         if (circuits.size() >= MAX_TRACKED_CIRCUITS) {
-            circuits.entrySet().removeIf(e -> e.getValue().isIdleClosed());
+            int toRemove = circuits.size() - MAX_TRACKED_CIRCUITS + 1;
+            var it = circuits.entrySet().iterator();
+            while (it.hasNext() && toRemove > 0) {
+                if (it.next().getValue().state == State.CLOSED) {
+                    it.remove();
+                    toRemove--;
+                }
+            }
         }
     }
 
@@ -123,22 +172,27 @@ public class CircuitBreaker {
         private State state = State.CLOSED;
         private int halfOpenSuccesses = 0;
         private int halfOpenInFlight = 0;
+        private long probeGeneration = 0;
         private Instant openedAt = null;
+        private Instant lastActivityAt;
 
-        EndpointCircuit(int windowSize) {
+        EndpointCircuit(int windowSize, Instant now) {
             this.window = new SlidingWindowRingBuffer(windowSize);
+            this.lastActivityAt = now;
         }
 
-        synchronized boolean isIdleClosed() {
-            return state == State.CLOSED && window.failureCount() == 0;
+        synchronized boolean isIdleSince(Instant cutoff) {
+            return state == State.CLOSED && lastActivityAt.isBefore(cutoff);
         }
 
         synchronized boolean allow(Instant now, Duration openDuration) {
+            lastActivityAt = now;
             if (state == State.OPEN) {
                 if (Duration.between(openedAt, now).compareTo(openDuration) >= 0) {
                     state = State.HALF_OPEN;
                     halfOpenSuccesses = 0;
                     halfOpenInFlight = 1;
+                    probeGeneration++;
                     return true;
                 }
                 return false;
@@ -148,13 +202,18 @@ public class CircuitBreaker {
                     return false;
                 }
                 halfOpenInFlight++;
+                probeGeneration++;
                 return true;
             }
             return true;
         }
 
-        synchronized void onSuccess(int halfOpenSuccessThreshold) {
+        synchronized void onSuccess(int halfOpenSuccessThreshold, Instant now, Long callerProbeGen) {
+            lastActivityAt = now;
             if (state == State.HALF_OPEN) {
+                if (callerProbeGen != null && callerProbeGen != probeGeneration) {
+                    return;
+                }
                 halfOpenInFlight = Math.max(0, halfOpenInFlight - 1);
                 halfOpenSuccesses++;
                 if (halfOpenSuccesses >= halfOpenSuccessThreshold) {
@@ -169,12 +228,16 @@ public class CircuitBreaker {
             }
         }
 
-        synchronized void onFailure(int minimumCalls, double failureRateThreshold, Instant now) {
+        synchronized void onFailure(int minimumCalls, double failureRateThreshold, Instant now, Long callerProbeGen) {
+            lastActivityAt = now;
             if (state == State.OPEN) {
                 // Ignore late failures from requests started before circuit opened so recovery isn't pushed out
                 return;
             }
             if (state == State.HALF_OPEN) {
+                if (callerProbeGen != null && callerProbeGen != probeGeneration) {
+                    return;
+                }
                 state = State.OPEN;
                 openedAt = now;
                 halfOpenSuccesses = 0;
@@ -188,8 +251,8 @@ public class CircuitBreaker {
             }
         }
 
-        synchronized void releaseHalfOpenProbe() {
-            if (state == State.HALF_OPEN) {
+        synchronized void releaseHalfOpenProbe(Long callerProbeGen) {
+            if (state == State.HALF_OPEN && (callerProbeGen == null || callerProbeGen == probeGeneration)) {
                 halfOpenInFlight = Math.max(0, halfOpenInFlight - 1);
             }
         }
