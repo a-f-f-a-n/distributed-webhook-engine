@@ -13,14 +13,4 @@ public record DeliveryAttempt(
         Duration latency,
         Instant attemptedAt
 ) {
-    public DeliveryAttempt(
-            String eventId,
-            int attemptNumber,
-            int httpStatusCode,
-            boolean success,
-            String errorMessage,
-            Duration latency,
-            Instant attemptedAt) {
-        this(eventId, 0, attemptNumber, httpStatusCode, success, errorMessage, latency, attemptedAt);
-    }
 }
