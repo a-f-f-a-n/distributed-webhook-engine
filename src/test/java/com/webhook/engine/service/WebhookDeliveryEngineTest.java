@@ -176,7 +176,7 @@ class WebhookDeliveryEngineTest {
     }
 
     @Test
-    void pollAndDeliverSchedulesFairlyAcrossTenants() {
+    void pollAndDeliverSchedulesFairlyAcrossTenants() throws Exception {
         repository.saveEndpoint(new WebhookEndpoint(
                 "ep-1-fair", "tenant-1", "https://hooks.tenant1.com/events",
                 "whsec_1", true, 50, 50, clock.instant()
@@ -188,9 +188,22 @@ class WebhookDeliveryEngineTest {
         repository.saveEndpoint(tenantBEndpoint);
 
         java.util.List<String> deliveredOrder = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        java.util.concurrent.CountDownLatch tenant2Started = new java.util.concurrent.CountDownLatch(1);
         java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(14);
         WebhookHttpClientPort recordingClient = (url, body, headers) -> {
-            deliveredOrder.add(headers.get(WebhookDeliveryEngine.HEADER_EVENT_ID));
+            String eventId = headers.get(WebhookDeliveryEngine.HEADER_EVENT_ID);
+            if (eventId.startsWith("t2-")) {
+                tenant2Started.countDown();
+            } else {
+                try {
+                    assertTrue(tenant2Started.await(5, java.util.concurrent.TimeUnit.SECONDS),
+                            "tenant-2 should be interleaved ahead of tenant-1 backlog");
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+            }
+            deliveredOrder.add(eventId);
             latch.countDown();
             return new HttpResponse(200, "ok", null);
         };
@@ -215,12 +228,7 @@ class WebhookDeliveryEngineTest {
 
         // Single non-blocking pollAndDeliver batch dispatches all 14 concurrently
         engine.pollAndDeliver();
-        try {
-            assertTrue(latch.await(5, java.util.concurrent.TimeUnit.SECONDS));
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new AssertionError(e);
-        }
+        assertTrue(latch.await(5, java.util.concurrent.TimeUnit.SECONDS));
         assertEquals(14, deliveredOrder.size());
         assertTrue(deliveredOrder.contains("t2-1"));
         assertTrue(deliveredOrder.contains("t2-2"));
