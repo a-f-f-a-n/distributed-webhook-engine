@@ -66,9 +66,7 @@ public record WebhookEvent(
         if (status == null) {
             status = DeliveryStatus.PENDING;
         }
-        if (createdAt == null) {
-            createdAt = Instant.now();
-        }
+        Objects.requireNonNull(createdAt, "createdAt must not be null");
         if (generationStartedAt == null) {
             generationStartedAt = createdAt;
         }
@@ -98,11 +96,8 @@ public record WebhookEvent(
         );
     }
 
-    public WebhookEvent withReplay() {
-        return withReplay(Instant.now());
-    }
-
     public WebhookEvent withReplay(Instant replayedAt) {
+        Objects.requireNonNull(replayedAt, "replayedAt must not be null");
         return new WebhookEvent(
                 eventId, endpointId, eventType, payload, headers,
                 0, replayGeneration + 1, version + 1,
