@@ -22,7 +22,7 @@ public class ExponentialBackoffJitter {
     }
 
     public ExponentialBackoffJitter(Duration baseDelay, Duration maxDelay, double multiplier, RandomGenerator random) {
-        this(baseDelay, maxDelay, multiplier, () -> Objects.requireNonNull(random, "random must not be null"));
+        this(baseDelay, maxDelay, multiplier, () -> random);
         Objects.requireNonNull(random, "random must not be null");
     }
 
@@ -30,14 +30,13 @@ public class ExponentialBackoffJitter {
             Duration baseDelay, Duration maxDelay, double multiplier, Supplier<RandomGenerator> randomSupplier) {
         Objects.requireNonNull(baseDelay, "baseDelay must not be null");
         Objects.requireNonNull(maxDelay, "maxDelay must not be null");
-        Objects.requireNonNull(randomSupplier, "randomSupplier must not be null");
         if (baseDelay.isNegative() || baseDelay.isZero()) {
             throw new IllegalArgumentException("baseDelay must be > 0");
         }
         if (maxDelay.compareTo(baseDelay) < 0) {
             throw new IllegalArgumentException("maxDelay must be >= baseDelay");
         }
-        if (multiplier < 1.0) {
+        if (!Double.isFinite(multiplier) || multiplier < 1.0) {
             throw new IllegalArgumentException("multiplier must be >= 1.0");
         }
         this.baseDelay = baseDelay;
@@ -47,16 +46,12 @@ public class ExponentialBackoffJitter {
     }
 
     public Duration nextDelay(int attempt) {
-        if (attempt < 0) {
-            throw new IllegalArgumentException("attempt must be >= 0");
-        }
-        long capMillis = maxDelay.toMillis();
-        double rawMillis = baseDelay.toMillis() * Math.pow(multiplier, Math.min(attempt, 30));
-        long boundedMillis = (long) Math.min(capMillis, rawMillis);
+        long boundedMillis = maxPossibleDelay(attempt).toMillis();
         if (boundedMillis <= 0) {
             return Duration.ZERO;
         }
-        long jitteredMillis = randomSupplier.get().nextLong(boundedMillis + 1);
+        long bound = boundedMillis == Long.MAX_VALUE ? Long.MAX_VALUE : boundedMillis + 1;
+        long jitteredMillis = randomSupplier.get().nextLong(bound);
         return Duration.ofMillis(jitteredMillis);
     }
 
@@ -65,7 +60,8 @@ public class ExponentialBackoffJitter {
             throw new IllegalArgumentException("attempt must be >= 0");
         }
         long capMillis = maxDelay.toMillis();
-        double rawMillis = baseDelay.toMillis() * Math.pow(multiplier, Math.min(attempt, 30));
+        double baseMillis = baseDelay.toNanos() / 1_000_000.0;
+        double rawMillis = baseMillis * Math.pow(multiplier, attempt);
         return Duration.ofMillis((long) Math.min(capMillis, rawMillis));
     }
 }
