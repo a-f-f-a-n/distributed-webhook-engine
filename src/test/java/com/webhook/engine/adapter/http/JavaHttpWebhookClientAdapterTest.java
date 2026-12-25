@@ -7,10 +7,15 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -18,12 +23,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class JavaHttpWebhookClientAdapterTest {
 
     private HttpServer server;
+    private ExecutorService serverExecutor;
     private int port;
 
     @BeforeEach
     void startServer() throws Exception {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.setExecutor(java.util.concurrent.Executors.newCachedThreadPool());
+        serverExecutor = Executors.newCachedThreadPool();
+        server.setExecutor(serverExecutor);
         port = server.getAddress().getPort();
         server.createContext("/ok", exchange -> {
             byte[] resp = "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
@@ -74,6 +81,7 @@ class JavaHttpWebhookClientAdapterTest {
     @AfterEach
     void stopServer() {
         server.stop(0);
+        serverExecutor.shutdownNow();
     }
 
     @Test
@@ -96,38 +104,29 @@ class JavaHttpWebhookClientAdapterTest {
     }
 
     @Test
-    void blocksLoopbackWhenPrivateTargetsDisallowed() {
-        JavaHttpWebhookClientAdapter strictClient = new JavaHttpWebhookClientAdapter(
-                Duration.ofSeconds(2), Duration.ofSeconds(2), new UrlValidator(false));
-
-        HttpResponse blocked = strictClient.post("http://127.0.0.1:" + port + "/ok", "{}", Map.of());
-        assertEquals(0, blocked.statusCode());
-        assertTrue(blocked.errorMessage().contains("Blocked URL"));
+    void blocksLoopbackWhenPrivateTargetsDisallowed() throws Exception {
+        try (JavaHttpWebhookClientAdapter strictClient = new JavaHttpWebhookClientAdapter(
+                Duration.ofSeconds(2), Duration.ofSeconds(2), new UrlValidator(false))) {
+            HttpResponse blocked = strictClient.post("http://127.0.0.1:" + port + "/ok", "{}", Map.of());
+            assertEquals(0, blocked.statusCode());
+            assertTrue(blocked.errorMessage().contains("Blocked URL"));
+        }
     }
 
     @Test
-    void blocksDnsRebindingAtConnectTime() {
+    void blocksDnsRebindingAtConnectTime() throws Exception {
         UrlValidator rebindingValidator = new UrlValidator(false) {
-            private int calls = 0;
-
             @Override
-            public ValidatedTarget validateAndResolve(String rawUrl) {
-                return new ValidatedTarget(java.net.URI.create(rawUrl),
-                        java.net.InetAddress.getLoopbackAddress());
-            }
-
-            @Override
-            public java.net.InetAddress[] resolveAndValidateAll(String host) throws java.net.UnknownHostException {
-                calls++;
-                throw new IllegalArgumentException("Blocked destination IP address for host: " + host + " (call " + calls + ")");
+            public InetAddress[] resolveAndValidateAll(String host) throws UnknownHostException {
+                throw new IllegalArgumentException("Blocked destination IP address for host: " + host);
             }
         };
-        JavaHttpWebhookClientAdapter client = new JavaHttpWebhookClientAdapter(
-                Duration.ofSeconds(2), Duration.ofSeconds(2), rebindingValidator);
-
-        HttpResponse blocked = client.post("https://rebind.example.com:" + port + "/ok", "{}", Map.of());
-        assertEquals(0, blocked.statusCode());
-        assertTrue(blocked.errorMessage().contains("Blocked destination IP address"));
+        try (JavaHttpWebhookClientAdapter client = new JavaHttpWebhookClientAdapter(
+                Duration.ofSeconds(2), Duration.ofSeconds(2), rebindingValidator)) {
+            HttpResponse blocked = client.post("https://rebind.example.com:" + port + "/ok", "{}", Map.of());
+            assertEquals(0, blocked.statusCode());
+            assertTrue(blocked.errorMessage().contains("Blocked destination IP address"));
+        }
     }
 
     @Test
@@ -136,7 +135,7 @@ class JavaHttpWebhookClientAdapterTest {
                 Duration.ofMillis(200), Duration.ofMillis(500), new UrlValidator(true))) {
             long startNanos = System.nanoTime();
             HttpResponse response = client.post("http://127.0.0.1:" + port + "/trickle-500", "{}", Map.of());
-            long elapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
 
             assertEquals(0, response.statusCode());
             assertTrue(response.errorMessage().contains("deadline exceeded"),
@@ -151,7 +150,7 @@ class JavaHttpWebhookClientAdapterTest {
                 Duration.ofMillis(500), Duration.ofSeconds(2), new UrlValidator(true))) {
             long startNanos = System.nanoTime();
             HttpResponse response = client.post("http://127.0.0.1:" + port + "/trickle-200", "{}", Map.of());
-            long elapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
 
             assertEquals(200, response.statusCode());
             assertEquals(null, response.body());
