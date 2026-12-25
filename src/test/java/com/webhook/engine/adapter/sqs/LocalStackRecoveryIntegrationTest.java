@@ -57,6 +57,13 @@ class LocalStackRecoveryIntegrationTest {
         objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
     }
 
+    @org.junit.jupiter.api.AfterAll
+    static void closeAws() {
+        if (sqsClient != null) {
+            sqsClient.close();
+        }
+    }
+
     @Test
     void recoversUnacknowledgedMessageAfterSqsVisibilityTimeoutAndRoutesPoisonToDlq() throws Exception {
         SqsWebhookQueueAdapter queue = new SqsWebhookQueueAdapter(sqsClient, objectMapper, mainQueueUrl, dlqUrl, 2);
