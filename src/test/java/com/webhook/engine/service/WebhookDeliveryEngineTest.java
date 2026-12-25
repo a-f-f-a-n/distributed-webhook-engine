@@ -269,7 +269,7 @@ class WebhookDeliveryEngineTest {
         assertEquals(DeliveryStatus.DEAD_LETTER, engine.deliver(event).resultingStatus());
 
         // Replay DLQ -> increments replayGeneration, preserves attempt history, second delivery succeeds
-        int replayed = engine.replayDeadLetters("ep-1");
+        int replayed = engine.replayDeadLettersForTenant("tenant-1", "ep-1");
         assertEquals(1, replayed);
 
         WebhookEvent reset = repository.findEventById("evt-idem").orElseThrow();
@@ -466,7 +466,7 @@ class WebhookDeliveryEngineTest {
         assertTrue(result.errorMessage().contains("Max event age"));
 
         // Replay gives fresh generationStartedAt window -> delivery succeeds!
-        assertEquals(1, engine.replayDeadLetters("ep-1"));
+        assertEquals(1, engine.replayDeadLettersForTenant("tenant-1", "ep-1"));
         WebhookEvent replayed = repository.findEventById("evt-old").orElseThrow();
         assertTrue(engine.deliver(replayed).delivered());
     }

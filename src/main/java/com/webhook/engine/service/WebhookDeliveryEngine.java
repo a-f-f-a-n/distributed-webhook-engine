@@ -19,22 +19,29 @@ import com.webhook.engine.resilience.ExponentialBackoffJitter;
 import com.webhook.engine.resilience.RateLimiter;
 import com.webhook.engine.resilience.TokenBucketRateLimiter;
 import com.webhook.engine.security.HmacSigner;
+import com.webhook.engine.security.SecretEncryptor;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
@@ -74,7 +81,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
     private final ExecutorService deliveryExecutor =
             Executors.newVirtualThreadPerTaskExecutor();
     private final OutboxPort outbox;
-    private final com.webhook.engine.security.SecretEncryptor secretEncryptor;
+    private final SecretEncryptor secretEncryptor;
     private static final Duration DEFAULT_DELIVERY_LEASE = Duration.ofSeconds(30);
     private static final Duration DEFAULT_MAX_EVENT_AGE = Duration.ofHours(24);
 
@@ -161,7 +168,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         private DeficitRoundRobinScheduler<QueueMessage> scheduler;
         private IdempotencyStorePort idempotencyStore;
         private OutboxPort outbox;
-        private com.webhook.engine.security.SecretEncryptor secretEncryptor;
+        private SecretEncryptor secretEncryptor;
         private MeterRegistry meterRegistry;
         private int maxAttempts = 5;
         private int maxInFlightDeliveries = DEFAULT_MAX_IN_FLIGHT;
@@ -185,7 +192,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         public Builder scheduler(DeficitRoundRobinScheduler<QueueMessage> scheduler) { this.scheduler = scheduler; return this; }
         public Builder idempotencyStore(IdempotencyStorePort idempotencyStore) { this.idempotencyStore = idempotencyStore; return this; }
         public Builder outbox(OutboxPort outbox) { this.outbox = outbox; return this; }
-        public Builder secretEncryptor(com.webhook.engine.security.SecretEncryptor secretEncryptor) { this.secretEncryptor = secretEncryptor; return this; }
+        public Builder secretEncryptor(SecretEncryptor secretEncryptor) { this.secretEncryptor = secretEncryptor; return this; }
         public Builder meterRegistry(MeterRegistry meterRegistry) { this.meterRegistry = meterRegistry; return this; }
         public Builder maxAttempts(int maxAttempts) { this.maxAttempts = maxAttempts; return this; }
         public Builder maxInFlightDeliveries(int maxInFlightDeliveries) { this.maxInFlightDeliveries = maxInFlightDeliveries; return this; }
@@ -220,10 +227,6 @@ public class WebhookDeliveryEngine implements AutoCloseable {
             queue.enqueue(event);
         }
         return event;
-    }
-
-    public int replayDeadLetters(String endpointIdFilter) {
-        return replayDeadLettersForTenant(null, endpointIdFilter);
     }
 
     private static final int MAX_DLQ_REPLAY_BATCH = 500;
@@ -287,7 +290,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         }
     }
 
-    @jakarta.annotation.PreDestroy
+    @PreDestroy
     @Override
     public void close() {
         deliveryExecutor.shutdown();
@@ -321,10 +324,20 @@ public class WebhookDeliveryEngine implements AutoCloseable {
             return DeliveryResult.deferred("Not yet due for retry");
         }
 
-        AtomicInteger endpointInFlight =
-                inFlightPerEndpoint.computeIfAbsent(current.endpointId(), k -> new AtomicInteger(0));
-        if (endpointInFlight.incrementAndGet() > MAX_IN_FLIGHT_PER_ENDPOINT) {
-            endpointInFlight.decrementAndGet();
+        final boolean[] acquiredEndpointSlot = {false};
+        inFlightPerEndpoint.compute(current.endpointId(), (k, existing) -> {
+            int count = existing == null ? 0 : existing.get();
+            if (count >= MAX_IN_FLIGHT_PER_ENDPOINT) {
+                return existing;
+            }
+            acquiredEndpointSlot[0] = true;
+            if (existing == null) {
+                return new AtomicInteger(1);
+            }
+            existing.incrementAndGet();
+            return existing;
+        });
+        if (!acquiredEndpointSlot[0]) {
             log.debug("Endpoint {} reached per-endpoint concurrency limit ({}); deferring event {}",
                     current.endpointId(), MAX_IN_FLIGHT_PER_ENDPOINT, current.eventId());
             return DeliveryResult.deferred("Endpoint concurrency limit reached");
@@ -339,27 +352,13 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         WebhookEndpoint endpoint = resolveEndpoint(claimed.endpointId()).orElse(null);
         if (endpoint == null || !endpoint.enabled()) {
             String reason = endpoint == null ? "Endpoint not found" : "Endpoint disabled";
-            WebhookEvent dead = claimed.withDeadLetter(claimed.attemptCount(), reason);
-            if (!transitionWithOutbox(claimed, dead, OutboxPort.Destination.DLQ, 0)) {
-                log.warn("Stale delivery lease for event {} (version {}); skipping disabled-endpoint DLQ transition",
-                        claimed.eventId(), claimed.version());
-                return DeliveryResult.expiredLease();
-            }
-            dlqCounter.increment();
-            return DeliveryResult.deadLettered(0, reason);
+            return deadLetterWithOutbox(claimed, reason, "disabled-endpoint");
         }
 
         Duration age = Duration.between(claimed.generationStartedAt(), now);
         if (age.compareTo(maxEventAge) >= 0) {
             String reason = "Max event age (" + maxEventAge.toHours() + "h) exceeded";
-            WebhookEvent dead = claimed.withDeadLetter(claimed.attemptCount(), reason);
-            if (!transitionWithOutbox(claimed, dead, OutboxPort.Destination.DLQ, 0)) {
-                log.warn("Stale delivery lease for event {} (version {}); skipping max-age DLQ transition",
-                        claimed.eventId(), claimed.version());
-                return DeliveryResult.expiredLease();
-            }
-            dlqCounter.increment();
-            return DeliveryResult.deadLettered(0, reason);
+            return deadLetterWithOutbox(claimed, reason, "max-age");
         }
 
         if (!circuitBreaker.allowRequest(endpoint.id())) {
@@ -393,16 +392,12 @@ public class WebhookDeliveryEngine implements AutoCloseable {
                 signature = hmacSigner.sign(plaintextSecret, now, claimed.payload());
             } catch (IllegalArgumentException | IllegalStateException e) {
                 String reason = "Credential/signing error: " + e.getMessage();
-                WebhookEvent dead = claimed.withDeadLetter(claimed.attemptCount(), reason);
-                if (!transitionWithOutbox(claimed, dead, OutboxPort.Destination.DLQ, 0)) {
-                    log.warn("Stale delivery lease for event {} (version {}); skipping crypto-error DLQ transition",
-                            claimed.eventId(), claimed.version());
-                    return DeliveryResult.expiredLease();
+                DeliveryResult result = deadLetterWithOutbox(claimed, reason, "crypto-error");
+                if (result.resultingStatus() == DeliveryStatus.DEAD_LETTER) {
+                    log.error("Moved webhook event {} to DLQ due to credential/signing failure: {}",
+                            claimed.eventId(), e.getMessage());
                 }
-                dlqCounter.increment();
-                log.error("Moved webhook event {} to DLQ due to credential/signing failure: {}",
-                        claimed.eventId(), e.getMessage());
-                return DeliveryResult.deadLettered(0, reason);
+                return result;
             }
 
             Map<String, String> headers = new HashMap<>();
@@ -477,8 +472,20 @@ public class WebhookDeliveryEngine implements AutoCloseable {
             }
         }
         } finally {
-            endpointInFlight.decrementAndGet();
+            inFlightPerEndpoint.computeIfPresent(current.endpointId(),
+                    (k, count) -> count.decrementAndGet() <= 0 ? null : count);
         }
+    }
+
+    private DeliveryResult deadLetterWithOutbox(WebhookEvent claimed, String reason, String context) {
+        WebhookEvent dead = claimed.withDeadLetter(claimed.attemptCount(), reason);
+        if (!transitionWithOutbox(claimed, dead, OutboxPort.Destination.DLQ, 0)) {
+            log.warn("Stale delivery lease for event {} (version {}); skipping {} DLQ transition",
+                    claimed.eventId(), claimed.version(), context);
+            return DeliveryResult.expiredLease();
+        }
+        dlqCounter.increment();
+        return DeliveryResult.deadLettered(0, reason);
     }
 
     static boolean isRetryableStatus(int statusCode) {
@@ -537,26 +544,20 @@ public class WebhookDeliveryEngine implements AutoCloseable {
             return false;
         }
         if (outbox == null) {
-            if (destination == OutboxPort.Destination.DLQ) {
-                queue.enqueueDeadLetter(next);
-            } else if (delaySeconds > 0) {
-                queue.enqueueDelayed(next, Duration.ofSeconds(delaySeconds));
-            } else {
-                queue.enqueue(next);
-            }
+            OutboxPublisher.dispatchToQueue(queue, destination, delaySeconds, next);
         }
         return true;
     }
 
     static String computeFingerprint(String endpointId, String eventType, String payload) {
         try {
-            var digest = java.security.MessageDigest.getInstance("SHA-256");
+            var digest = MessageDigest.getInstance("SHA-256");
             String canonical = endpointId.length() + ":" + endpointId + "|"
                     + eventType.length() + ":" + eventType + "|"
                     + payload.length() + ":" + payload;
-            byte[] hash = digest.digest(canonical.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            return java.util.HexFormat.of().formatHex(hash);
-        } catch (java.security.NoSuchAlgorithmException e) {
+            byte[] hash = digest.digest(canonical.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(hash);
+        } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256 unavailable", e);
         }
     }
@@ -565,11 +566,11 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         endpointCache.remove(endpointId);
     }
 
-    private java.util.Optional<WebhookEndpoint> resolveEndpoint(String endpointId) {
+    private Optional<WebhookEndpoint> resolveEndpoint(String endpointId) {
         Instant now = clock.instant();
         CachedEndpoint cached = endpointCache.get(endpointId);
         if (cached != null && cached.expiresAt().isAfter(now)) {
-            return java.util.Optional.of(cached.endpoint());
+            return Optional.of(cached.endpoint());
         }
         if (endpointCache.size() >= MAX_ENDPOINT_CACHE_SIZE) {
             endpointCache.entrySet().removeIf(e -> !e.getValue().expiresAt().isAfter(now));
@@ -577,7 +578,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
                 endpointCache.clear();
             }
         }
-        java.util.Optional<WebhookEndpoint> loaded = repository.findEndpointById(endpointId);
+        Optional<WebhookEndpoint> loaded = repository.findEndpointById(endpointId);
         loaded.ifPresent(ep -> endpointCache.put(endpointId, new CachedEndpoint(ep, now.plus(ENDPOINT_CACHE_TTL))));
         return loaded;
     }
