@@ -91,13 +91,13 @@ class PostgresOutboxIntegrationTest {
         assertTrue(adapter.claimBatch(10, Duration.ofSeconds(30)).isEmpty());
 
         // Mark failed -> available after 5s backoff
-        adapter.markFailed(claimed.getFirst().id(), clock.instant().plusSeconds(5));
+        assertTrue(adapter.markFailed(claimed.getFirst().id(), claimed.getFirst().leaseToken(), clock.instant().plusSeconds(5)));
         assertTrue(adapter.claimBatch(10, Duration.ofSeconds(30)).isEmpty());
 
         clock.advance(Duration.ofSeconds(6));
         var reclaimed = adapter.claimBatch(10, Duration.ofSeconds(30));
         assertEquals(1, reclaimed.size());
-        adapter.markSent(reclaimed.getFirst().id());
+        assertTrue(adapter.markSent(reclaimed.getFirst().id(), reclaimed.getFirst().leaseToken()));
         assertTrue(adapter.claimBatch(10, Duration.ofSeconds(30)).isEmpty());
 
         // Failed outbox recovery: markDead -> count FAILED -> replayFailedOutbox -> reclaimable
@@ -106,7 +106,7 @@ class PostgresOutboxIntegrationTest {
         assertEquals(1, failedClaim.size());
         assertTrue(adapter.markDead(failedClaim.getFirst().id(), failedClaim.getFirst().leaseToken()));
         assertEquals(1L, adapter.countByStatus("FAILED"));
-        assertEquals(1, adapter.replayFailedOutbox());
+        assertEquals(1, adapter.replayFailedOutbox("tenant-pg"));
         assertEquals(0L, adapter.countByStatus("FAILED"));
         var reclaimedAfterReplay = adapter.claimBatch(10, Duration.ofSeconds(30));
         assertEquals(1, reclaimedAfterReplay.size());

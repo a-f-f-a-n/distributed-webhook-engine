@@ -294,8 +294,23 @@ class WebhookDeliveryEngineTest {
                 return repository.tryClaimForDelivery(cur, now, leaseUntil);
             }
             @Override public boolean transitionEventState(WebhookEvent cur, WebhookEvent nxt) { return repository.transitionEventState(cur, nxt); }
+            @Override public com.webhook.engine.port.IdempotencyStorePort.AcquireResult ingestAtomically(
+                    WebhookEvent e, String t, String k, String fp, java.time.Duration ttl,
+                    com.webhook.engine.port.IdempotencyStorePort id, com.webhook.engine.port.OutboxPort ob) {
+                return repository.ingestAtomically(e, t, k, fp, ttl, id, ob);
+            }
+            @Override public boolean transitionWithAttempt(WebhookEvent c, WebhookEvent n, com.webhook.engine.domain.DeliveryAttempt a) {
+                return repository.transitionWithAttempt(c, n, a);
+            }
+            @Override public boolean transitionAndOutbox(WebhookEvent c, WebhookEvent n, com.webhook.engine.domain.DeliveryAttempt a,
+                    com.webhook.engine.port.OutboxPort.Destination d, int delay, com.webhook.engine.port.OutboxPort ob) {
+                return repository.transitionAndOutbox(c, n, a, d, delay, ob);
+            }
             @Override public java.util.Optional<WebhookEvent> findEventById(String id) { return repository.findEventById(id); }
             @Override public java.util.List<WebhookEvent> findEventsByStatus(DeliveryStatus s) { return repository.findEventsByStatus(s); }
+            @Override public java.util.List<WebhookEvent> findDeadLettersForTenant(String t, String ep, int l) {
+                return repository.findDeadLettersForTenant(t, ep, l);
+            }
             @Override public void recordAttempt(com.webhook.engine.domain.DeliveryAttempt a) { repository.recordAttempt(a); }
             @Override public java.util.List<com.webhook.engine.domain.DeliveryAttempt> findAttemptsByEventId(String id) { return repository.findAttemptsByEventId(id); }
         };

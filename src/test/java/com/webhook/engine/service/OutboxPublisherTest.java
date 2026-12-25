@@ -59,7 +59,10 @@ class OutboxPublisherTest {
     @Test
     void marksOutboxEntryDeadAfterMaxAttempts() {
         MutableClock clock = new MutableClock(Instant.parse("2026-12-03T12:00:00Z"));
-        InMemoryOutboxAdapter outbox = new InMemoryOutboxAdapter(clock);
+        var repository = new com.webhook.engine.adapter.memory.InMemoryWebhookRepositoryAdapter();
+        repository.saveEndpoint(new com.webhook.engine.domain.WebhookEndpoint(
+                "ep-1", "tenant-1", "https://example.com/hook", "secret", true, 10, 20, clock.instant()));
+        InMemoryOutboxAdapter outbox = new InMemoryOutboxAdapter(clock, repository);
         WebhookQueuePort brokenQueue = new WebhookQueuePort() {
             @Override public void enqueue(WebhookEvent event) { throw new RuntimeException("permanent error"); }
             @Override public void enqueueDelayed(WebhookEvent event, Duration delay) {}
@@ -80,7 +83,7 @@ class OutboxPublisherTest {
         }
         assertEquals(0, outbox.pendingCount());
         assertEquals(1L, outbox.countByStatus("FAILED"));
-        assertEquals(1, outbox.replayFailedOutbox());
+        assertEquals(1, outbox.replayFailedOutbox("tenant-1"));
         assertEquals(0L, outbox.countByStatus("FAILED"));
         assertEquals(1L, outbox.countByStatus("PENDING"));
     }

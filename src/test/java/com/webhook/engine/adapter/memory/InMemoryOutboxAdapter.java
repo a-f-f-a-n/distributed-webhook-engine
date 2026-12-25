@@ -57,7 +57,7 @@ public class InMemoryOutboxAdapter implements OutboxPort {
     }
 
     @Override
-    public void append(Destination destination, int delaySeconds, WebhookEvent event) {
+    public synchronized void append(Destination destination, int delaySeconds, WebhookEvent event) {
         long id = seq.getAndIncrement();
         store.put(id, new RecordEntry(id, destination, delaySeconds, event, clock.instant()));
     }
@@ -84,19 +84,9 @@ public class InMemoryOutboxAdapter implements OutboxPort {
     }
 
     @Override
-    public synchronized void markSent(long outboxId) {
-        RecordEntry e = store.get(outboxId);
-        if (e != null) {
-            e.sent = true;
-            e.lockedUntil = null;
-            e.leaseToken = null;
-        }
-    }
-
-    @Override
     public synchronized boolean markSent(long outboxId, String leaseToken) {
         RecordEntry e = store.get(outboxId);
-        if (e == null || !Objects.equals(e.leaseToken, leaseToken)) {
+        if (e == null || leaseToken == null || !Objects.equals(e.leaseToken, leaseToken)) {
             return false;
         }
         e.sent = true;
@@ -106,20 +96,9 @@ public class InMemoryOutboxAdapter implements OutboxPort {
     }
 
     @Override
-    public synchronized void markFailed(long outboxId, Instant nextAvailableAt) {
-        RecordEntry e = store.get(outboxId);
-        if (e != null) {
-            e.attempts++;
-            e.availableAt = nextAvailableAt;
-            e.lockedUntil = null;
-            e.leaseToken = null;
-        }
-    }
-
-    @Override
     public synchronized boolean markFailed(long outboxId, String leaseToken, Instant nextAvailableAt) {
         RecordEntry e = store.get(outboxId);
-        if (e == null || !Objects.equals(e.leaseToken, leaseToken)) {
+        if (e == null || leaseToken == null || !Objects.equals(e.leaseToken, leaseToken)) {
             return false;
         }
         e.attempts++;
@@ -130,20 +109,9 @@ public class InMemoryOutboxAdapter implements OutboxPort {
     }
 
     @Override
-    public synchronized void markDead(long outboxId) {
-        RecordEntry e = store.get(outboxId);
-        if (e != null) {
-            e.sent = true;
-            e.dead = true;
-            e.lockedUntil = null;
-            e.leaseToken = null;
-        }
-    }
-
-    @Override
     public synchronized boolean markDead(long outboxId, String leaseToken) {
         RecordEntry e = store.get(outboxId);
-        if (e == null || !Objects.equals(e.leaseToken, leaseToken)) {
+        if (e == null || leaseToken == null || !Objects.equals(e.leaseToken, leaseToken)) {
             return false;
         }
         e.sent = true;
@@ -151,23 +119,6 @@ public class InMemoryOutboxAdapter implements OutboxPort {
         e.lockedUntil = null;
         e.leaseToken = null;
         return true;
-    }
-
-    @Override
-    public synchronized int replayFailedOutbox() {
-        Instant now = clock.instant();
-        int replayed = 0;
-        for (RecordEntry e : store.values()) {
-            if (e.dead) {
-                e.dead = false;
-                e.sent = false;
-                e.attempts = 0;
-                e.availableAt = now;
-                e.lockedUntil = null;
-                replayed++;
-            }
-        }
-        return replayed;
     }
 
     @Override
@@ -181,6 +132,7 @@ public class InMemoryOutboxAdapter implements OutboxPort {
                 e.attempts = 0;
                 e.availableAt = now;
                 e.lockedUntil = null;
+                e.leaseToken = null;
                 replayed++;
             }
         }
@@ -189,20 +141,22 @@ public class InMemoryOutboxAdapter implements OutboxPort {
 
     @Override
     public synchronized long countByStatus(String status) {
-        return switch (status) {
-            case "PENDING" -> store.values().stream().filter(e -> !e.sent && !e.dead).count();
-            case "FAILED" -> store.values().stream().filter(e -> e.dead).count();
-            case "SENT" -> store.values().stream().filter(e -> e.sent && !e.dead).count();
-            default -> 0L;
-        };
+        return countMatching(status, null);
     }
 
     @Override
     public synchronized long countByStatus(String status, String tenantId) {
+        return countMatching(status, tenantId);
+    }
+
+    private long countMatching(String status, String tenantId) {
         return switch (status) {
-            case "PENDING" -> store.values().stream().filter(e -> !e.sent && !e.dead && belongsToTenant(e, tenantId)).count();
-            case "FAILED" -> store.values().stream().filter(e -> e.dead && belongsToTenant(e, tenantId)).count();
-            case "SENT" -> store.values().stream().filter(e -> e.sent && !e.dead && belongsToTenant(e, tenantId)).count();
+            case "PENDING" -> store.values().stream()
+                    .filter(e -> !e.sent && !e.dead && (tenantId == null || belongsToTenant(e, tenantId))).count();
+            case "FAILED" -> store.values().stream()
+                    .filter(e -> e.dead && (tenantId == null || belongsToTenant(e, tenantId))).count();
+            case "SENT" -> store.values().stream()
+                    .filter(e -> e.sent && !e.dead && (tenantId == null || belongsToTenant(e, tenantId))).count();
             default -> 0L;
         };
     }
@@ -224,6 +178,6 @@ public class InMemoryOutboxAdapter implements OutboxPort {
     }
 
     public synchronized int pendingCount() {
-        return (int) store.values().stream().filter(e -> !e.sent).count();
+        return (int) countByStatus("PENDING");
     }
 }

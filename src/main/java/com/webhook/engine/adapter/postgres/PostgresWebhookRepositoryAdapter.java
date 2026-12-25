@@ -409,26 +409,12 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
     }
 
     @Override
-    public void markSent(long outboxId) {
-        jdbc.update("UPDATE webhook_outbox SET status = 'SENT', locked_until = NULL, lease_token = NULL WHERE id = ?", outboxId);
-    }
-
-    @Override
     public boolean markSent(long outboxId, String leaseToken) {
         int updated = jdbc.update(
                 "UPDATE webhook_outbox SET status = 'SENT', locked_until = NULL, lease_token = NULL WHERE id = ? AND lease_token = ?",
                 outboxId, leaseToken
         );
         return updated > 0;
-    }
-
-    @Override
-    public void markFailed(long outboxId, Instant nextAvailableAt) {
-        jdbc.update(
-                "UPDATE webhook_outbox SET attempts = attempts + 1, available_at = ?, locked_until = NULL, lease_token = NULL WHERE id = ?",
-                Timestamp.from(nextAvailableAt),
-                outboxId
-        );
     }
 
     @Override
@@ -443,11 +429,6 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
     }
 
     @Override
-    public void markDead(long outboxId) {
-        jdbc.update("UPDATE webhook_outbox SET status = 'FAILED', locked_until = NULL, lease_token = NULL WHERE id = ?", outboxId);
-    }
-
-    @Override
     public boolean markDead(long outboxId, String leaseToken) {
         int updated = jdbc.update(
                 "UPDATE webhook_outbox SET status = 'FAILED', locked_until = NULL, lease_token = NULL WHERE id = ? AND lease_token = ?",
@@ -457,19 +438,11 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
     }
 
     @Override
-    public int replayFailedOutbox() {
-        return jdbc.update(
-                "UPDATE webhook_outbox SET status = 'PENDING', attempts = 0, available_at = ?, locked_until = NULL WHERE status = 'FAILED'",
-                Timestamp.from(clock.instant())
-        );
-    }
-
-    @Override
     public int replayFailedOutbox(String tenantId) {
         return jdbc.update(
                 """
                 UPDATE webhook_outbox o
-                SET status = 'PENDING', attempts = 0, available_at = ?, locked_until = NULL
+                SET status = 'PENDING', attempts = 0, available_at = ?, locked_until = NULL, lease_token = NULL
                 FROM webhook_events e
                 JOIN webhook_endpoints ep ON e.endpoint_id = ep.id
                 WHERE o.event_id = e.event_id
