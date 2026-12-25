@@ -5,8 +5,10 @@ import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.util.Base64;
+import java.util.Objects;
 
 /**
  * AES-256-GCM encryptor for protecting stored webhook signing secrets at rest.
@@ -16,16 +18,21 @@ public class SecretEncryptor {
     private static final String PREFIX = "enc:v1:";
     private static final int IV_LENGTH = 12;
     private static final int TAG_BITS = 128;
+    private static final int MIN_COMBINED_LENGTH = IV_LENGTH + (TAG_BITS / 8);
 
     private final SecretKeySpec keySpec;
     private final SecureRandom secureRandom = new SecureRandom();
 
     public SecretEncryptor(String rawKey) {
+        Objects.requireNonNull(rawKey, "rawKey must not be null");
+        if (rawKey.isBlank()) {
+            throw new IllegalArgumentException("rawKey must not be blank");
+        }
         try {
             byte[] keyBytes = MessageDigest.getInstance("SHA-256")
                     .digest(rawKey.getBytes(StandardCharsets.UTF_8));
             this.keySpec = new SecretKeySpec(keyBytes, "AES");
-        } catch (Exception e) {
+        } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("Failed to initialize AES key", e);
         }
     }
@@ -50,18 +57,26 @@ public class SecretEncryptor {
     }
 
     public String decrypt(String value) {
-        if (value == null || !value.startsWith(PREFIX)) {
+        if (value == null) {
+            return null;
+        }
+        if (!value.startsWith(PREFIX)) {
+            if (value.startsWith("enc:")) {
+                throw new IllegalStateException("Unsupported secret encryption version");
+            }
             return value;
         }
         try {
             byte[] combined = Base64.getDecoder().decode(value.substring(PREFIX.length()));
-            byte[] iv = new byte[IV_LENGTH];
-            byte[] ciphertext = new byte[combined.length - IV_LENGTH];
-            System.arraycopy(combined, 0, iv, 0, IV_LENGTH);
-            System.arraycopy(combined, IV_LENGTH, ciphertext, 0, ciphertext.length);
+            if (combined.length < MIN_COMBINED_LENGTH) {
+                throw new IllegalStateException("Encrypted secret payload is truncated");
+            }
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.DECRYPT_MODE, keySpec, new GCMParameterSpec(TAG_BITS, iv));
-            return new String(cipher.doFinal(ciphertext), StandardCharsets.UTF_8);
+            cipher.init(Cipher.DECRYPT_MODE, keySpec, new GCMParameterSpec(TAG_BITS, combined, 0, IV_LENGTH));
+            byte[] plain = cipher.doFinal(combined, IV_LENGTH, combined.length - IV_LENGTH);
+            return new String(plain, StandardCharsets.UTF_8);
+        } catch (IllegalStateException e) {
+            throw e;
         } catch (Exception e) {
             throw new IllegalStateException("Failed to decrypt secret", e);
         }
