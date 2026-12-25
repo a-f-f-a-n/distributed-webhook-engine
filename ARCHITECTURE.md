@@ -34,7 +34,7 @@ POST /api/v1/webhooks/dispatch (X-Api-Key, Idempotency-Key)
 │  2. CircuitBreaker (RingBuffer) ─► Sliding-window failure-rate protection   │
 │  3. RateLimiter (Redis / Local) ─► Global per-endpoint RPS & burst control  │
 │  4. SecretEncryptor + HmacSigner ► Decrypt AES-256-GCM secret, sign payload │
-│  5. JavaHttpWebhookClient      ──► Apache HttpClient 5 connect-time DNS     │
+│  5. JavaHttpWebhookClientAdapter ─► Apache HttpClient 5 connect-time DNS    │
 │                                    pinning, wall-clock deadline, 2xx abort  │
 │  6. ExponentialBackoffJitter   ──► Retryable (5xx/429/408) vs Permanent 4xx │
 └─────────────────────────────────────────────────────────────────────────────┘
@@ -78,4 +78,4 @@ POST /api/v1/webhooks/dispatch (X-Api-Key, Idempotency-Key)
 
 ### ADR-3: Non-Blocking Virtual-Thread Concurrency + Process-Local Resilience State
 - **Decision**: Dispatch delivery batches non-blockingly onto a managed Java 21 virtual-thread executor bounded by `Semaphore(32)`, with a multi-threaded Spring scheduling pool (`pool.size=4`) separating SQS polling, outbox publishing, and retention cleanup.
-- **Limitation**: `DeficitRoundRobinScheduler`, `TokenBucketRateLimiter`, and `CircuitBreaker` hold state in **process-local** memory. In a multi-instance deployment, limits and fairness apply per worker instance unless fronted by consistent-hashed routing or Redis-backed coordination.
+- **Limitation**: `DeficitRoundRobinScheduler` and `CircuitBreaker` hold state in **process-local** memory (as does `TokenBucketRateLimiter` when `webhook.redis.enabled=false`). With `webhook.redis.enabled=true`, `RedisTokenBucketRateLimiter` shares per-endpoint rate limits across instances, while scheduling fairness and circuit-breaker state remain per worker instance.
