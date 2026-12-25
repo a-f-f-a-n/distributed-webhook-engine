@@ -46,10 +46,6 @@ public class OutboxPublisher {
         this(outbox, queue, null, new SimpleMeterRegistry(), DEFAULT_MAPPER, DEFAULT_MAX_OUTBOX_ATTEMPTS, clock);
     }
 
-    public OutboxPublisher(OutboxPort outbox, WebhookQueuePort queue, MeterRegistry meterRegistry, Clock clock) {
-        this(outbox, queue, null, meterRegistry, DEFAULT_MAPPER, DEFAULT_MAX_OUTBOX_ATTEMPTS, clock);
-    }
-
     public OutboxPublisher(
             OutboxPort outbox,
             WebhookQueuePort queue,
@@ -92,13 +88,7 @@ public class OutboxPublisher {
                 WebhookEvent event = entry.event() != null
                         ? entry.event()
                         : objectMapper.readValue(entry.rawPayloadJson(), WebhookEvent.class);
-                if (entry.destination() == Destination.DLQ) {
-                    queue.enqueueDeadLetter(event);
-                } else if (entry.delaySeconds() > 0) {
-                    queue.enqueueDelayed(event, Duration.ofSeconds(entry.delaySeconds()));
-                } else {
-                    queue.enqueue(event);
-                }
+                dispatchToQueue(queue, entry.destination(), entry.delaySeconds(), event);
                 if (outbox.markSent(entry.id(), entry.leaseToken())) {
                     published++;
                 }
@@ -133,6 +123,16 @@ public class OutboxPublisher {
         int purgedIdempotency = idempotencyStore != null ? idempotencyStore.purgeExpired() : 0;
         if (purgedOutbox > 0 || purgedIdempotency > 0) {
             log.info("Purged {} sent outbox rows and {} expired idempotency rows", purgedOutbox, purgedIdempotency);
+        }
+    }
+
+    static void dispatchToQueue(WebhookQueuePort queue, Destination destination, int delaySeconds, WebhookEvent event) {
+        if (destination == Destination.DLQ) {
+            queue.enqueueDeadLetter(event);
+        } else if (delaySeconds > 0) {
+            queue.enqueueDelayed(event, Duration.ofSeconds(delaySeconds));
+        } else {
+            queue.enqueue(event);
         }
     }
 }
