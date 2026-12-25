@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.InvalidKeyException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HexFormat;
@@ -22,6 +23,9 @@ public class HmacSigner {
 
     public String sign(String secret, Instant timestamp, String payload) {
         Objects.requireNonNull(secret, "secret must not be null");
+        if (secret.isEmpty()) {
+            throw new IllegalArgumentException("secret must not be empty");
+        }
         Objects.requireNonNull(timestamp, "timestamp must not be null");
         Objects.requireNonNull(payload, "payload must not be null");
 
@@ -32,7 +36,7 @@ public class HmacSigner {
     }
 
     public boolean verify(String secret, String signatureHeader, String payload, Instant now, Duration tolerance) {
-        if (secret == null || signatureHeader == null || payload == null || now == null || tolerance == null) {
+        if (secret == null || secret.isEmpty() || signatureHeader == null || payload == null || now == null || tolerance == null) {
             return false;
         }
         Long timestampSec = null;
@@ -64,7 +68,7 @@ public class HmacSigner {
         Instant signedAt;
         try {
             signedAt = Instant.ofEpochSecond(timestampSec);
-        } catch (java.time.DateTimeException e) {
+        } catch (DateTimeException e) {
             return false;
         }
         Duration age = Duration.between(signedAt, now).abs();
