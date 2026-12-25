@@ -12,6 +12,8 @@ import com.webhook.engine.port.WebhookRepositoryPort;
 import com.webhook.engine.resilience.CircuitBreaker;
 import com.webhook.engine.resilience.DeficitRoundRobinScheduler;
 import com.webhook.engine.resilience.ExponentialBackoffJitter;
+import com.webhook.engine.resilience.RateLimiter;
+import com.webhook.engine.resilience.RedisTokenBucketRateLimiter;
 import com.webhook.engine.resilience.TokenBucketRateLimiter;
 import com.webhook.engine.security.ApiKeyAuthFilter;
 import com.webhook.engine.security.HmacSigner;
@@ -26,6 +28,9 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
+import org.springframework.core.env.Profiles;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
@@ -35,10 +40,15 @@ import software.amazon.awssdk.services.sqs.SqsClient;
 import java.net.URI;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.Map;
 
 @Configuration
 @EnableConfigurationProperties(WebhookProperties.class)
 public class EngineConfig {
+
+    private static boolean isProd(Environment env) {
+        return env.acceptsProfiles(Profiles.of("prod", "production"));
+    }
 
     @Bean
     public Clock clock() {
@@ -51,57 +61,59 @@ public class EngineConfig {
     }
 
     @Bean
-    public UrlValidator urlValidator(WebhookProperties props) {
+    public UrlValidator urlValidator(WebhookProperties props, Environment env) {
+        if (isProd(env) && props.getSecurity().isAllowPrivateTargets()) {
+            throw new IllegalStateException("Production profile must not enable webhook.security.allow-private-targets");
+        }
         return new UrlValidator(props.getSecurity().isAllowPrivateTargets());
     }
 
     @Bean
-    public SecretEncryptor secretEncryptor(WebhookProperties props, org.springframework.core.env.Environment env) {
+    public SecretEncryptor secretEncryptor(WebhookProperties props, Environment env) {
         String key = props.getSecurity().getEncryptionKey();
-        boolean isProd = java.util.Arrays.asList(env.getActiveProfiles()).contains("prod");
-        if (isProd) {
-            if ("dev-only-change-me-in-production".equals(key) || key == null || key.length() < 16) {
-                throw new IllegalStateException("Production profile requires a non-default webhook.security.encryption-key (>= 16 chars)");
-            }
-            if (props.getSecurity().getApiKeys().isEmpty()) {
-                throw new IllegalStateException("Production profile requires at least one configured API key in webhook.security.api-keys");
-            }
-            if (props.getSecurity().getApiKeys().containsKey("dev-api-key")
-                    || props.getSecurity().getApiKeys().containsKey("tenant-b-key")) {
-                throw new IllegalStateException("Production profile must not retain default dev-api-key or tenant-b-key");
-            }
-            if (props.getSecurity().isAllowPrivateTargets()) {
-                throw new IllegalStateException("Production profile must not enable webhook.security.allow-private-targets");
+        if (isProd(env)) {
+            if (key == null || key.isBlank() || key.trim().length() < 16
+                    || WebhookProperties.DEFAULT_DEV_ENCRYPTION_KEY.equals(key)) {
+                throw new IllegalStateException("Production profile requires a non-default webhook.security.encryption-key (>= 16 non-blank chars)");
             }
         }
         return new SecretEncryptor(key);
     }
 
     @Bean
-    @org.springframework.context.annotation.Primary
     @ConditionalOnProperty(prefix = "webhook.redis", name = "enabled", havingValue = "true")
-    public com.webhook.engine.resilience.RateLimiter redisRateLimiter(
-            org.springframework.data.redis.core.StringRedisTemplate redisTemplate,
-            Clock clock) {
-        return new com.webhook.engine.resilience.RedisTokenBucketRateLimiter(redisTemplate, clock);
+    public RateLimiter redisRateLimiter(StringRedisTemplate redisTemplate, Clock clock) {
+        return new RedisTokenBucketRateLimiter(redisTemplate, clock);
     }
 
     @Bean
-    @ConditionalOnMissingBean(com.webhook.engine.resilience.RateLimiter.class)
-    public com.webhook.engine.resilience.RateLimiter tokenBucketRateLimiter(Clock clock) {
+    @ConditionalOnMissingBean(RateLimiter.class)
+    public RateLimiter tokenBucketRateLimiter(Clock clock) {
         return new TokenBucketRateLimiter(clock);
     }
 
     @Bean
     public FilterRegistrationBean<ApiKeyAuthFilter> apiKeyAuthFilter(
             WebhookProperties props,
-            com.webhook.engine.resilience.RateLimiter rateLimiter,
-            org.springframework.core.env.Environment env) {
+            RateLimiter rateLimiter,
+            Environment env) {
         var sec = props.getSecurity();
-        boolean isProd = java.util.Arrays.asList(env.getActiveProfiles()).contains("prod");
-        java.util.Map<String, String> apiKeys = sec.getApiKeys();
-        if (!isProd && apiKeys.isEmpty()) {
-            apiKeys = java.util.Map.of("dev-api-key", "tenant-default", "tenant-b-key", "tenant-b");
+        boolean prod = isProd(env);
+        Map<String, String> apiKeys = sec.getApiKeys();
+        if (prod) {
+            if (apiKeys.isEmpty()) {
+                throw new IllegalStateException("Production profile requires at least one configured API key in webhook.security.api-keys");
+            }
+            if (apiKeys.containsKey("dev-api-key") || apiKeys.containsKey("tenant-b-key")) {
+                throw new IllegalStateException("Production profile must not retain default dev-api-key or tenant-b-key");
+            }
+            apiKeys.forEach((k, v) -> {
+                if (k == null || k.isBlank() || v == null || v.isBlank()) {
+                    throw new IllegalStateException("Production profile API keys and tenant IDs must not be blank");
+                }
+            });
+        } else if (apiKeys.isEmpty()) {
+            apiKeys = Map.of("dev-api-key", "tenant-default", "tenant-b-key", "tenant-b");
         }
         FilterRegistrationBean<ApiKeyAuthFilter> reg = new FilterRegistrationBean<>();
         reg.setFilter(new ApiKeyAuthFilter(
@@ -153,8 +165,12 @@ public class EngineConfig {
         var builder = SqsClient.builder().region(Region.of(props.getAws().getRegion()));
         String override = props.getAws().getEndpointOverride();
         if (override != null && !override.isBlank()) {
-            builder.endpointOverride(URI.create(override))
-                    .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("test", "test")));
+            URI endpointUri = URI.create(override);
+            builder.endpointOverride(endpointUri);
+            String host = endpointUri.getHost();
+            if (host != null && (host.equals("localhost") || host.equals("127.0.0.1") || host.contains("localstack"))) {
+                builder.credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("test", "test")));
+            }
         }
         return builder.build();
     }
@@ -191,7 +207,7 @@ public class EngineConfig {
             WebhookQueuePort queue,
             WebhookHttpClientPort httpClient,
             HmacSigner hmacSigner,
-            com.webhook.engine.resilience.RateLimiter rateLimiter,
+            RateLimiter rateLimiter,
             CircuitBreaker circuitBreaker,
             ExponentialBackoffJitter backoff,
             IdempotencyStorePort idempotencyStore,
@@ -213,7 +229,7 @@ public class EngineConfig {
                 .secretEncryptor(secretEncryptor)
                 .meterRegistry(meterRegistry)
                 .maxAttempts(e.getMaxAttempts())
-                .maxInFlightDeliveries(32)
+                .maxInFlightDeliveries(e.getMaxInFlightDeliveries())
                 .deliveryLeaseDuration(Duration.ofSeconds(leaseSeconds))
                 .maxEventAge(Duration.ofHours(e.getMaxEventAgeHours()))
                 .clock(clock)
