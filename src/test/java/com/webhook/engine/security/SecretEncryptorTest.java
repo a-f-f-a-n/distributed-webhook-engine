@@ -22,4 +22,13 @@ class SecretEncryptorTest {
         assertEquals(plaintext, encryptor.decrypt(enc1));
         assertEquals(plaintext, encryptor.decrypt(enc2));
     }
+
+    @Test
+    void encryptsAndDecryptsSecretEvenIfPlaintextStartsWithCipherPrefix() {
+        SecretEncryptor enc = new SecretEncryptor("test-master-key-123456");
+        String trickySecret = "enc:v1:user-literal-secret";
+        String encrypted = enc.encrypt(trickySecret);
+        assertNotEquals(trickySecret, encrypted);
+        assertEquals(trickySecret, enc.decrypt(encrypted));
+    }
 }
