@@ -85,7 +85,7 @@ class JavaHttpWebhookClientAdapterTest {
     }
 
     @Test
-    void deliversHttpPostWithoutRestrictedHeaderErrorAndDoesNotFollowRedirects() throws Exception {
+    void deliversHttpPostAndDoesNotFollowRedirects() throws Exception {
         try (JavaHttpWebhookClientAdapter localClient = new JavaHttpWebhookClientAdapter(
                 Duration.ofSeconds(2), Duration.ofSeconds(2), new UrlValidator(true))) {
 

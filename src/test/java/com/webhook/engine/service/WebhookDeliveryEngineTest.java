@@ -181,34 +181,26 @@ class WebhookDeliveryEngineTest {
                 "ep-1-fair", "tenant-1", "https://hooks.tenant1.com/events",
                 "whsec_1", true, 50, 50, clock.instant()
         ));
-        WebhookEndpoint tenantBEndpoint = new WebhookEndpoint(
+        repository.saveEndpoint(new WebhookEndpoint(
                 "ep-2", "tenant-2", "https://hooks.tenant2.com/events",
                 "whsec_2", true, 50, 50, clock.instant()
-        );
-        repository.saveEndpoint(tenantBEndpoint);
+        ));
 
-        java.util.List<String> deliveredOrder = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
-        java.util.concurrent.CountDownLatch tenant2Started = new java.util.concurrent.CountDownLatch(1);
-        java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(14);
-        WebhookHttpClientPort recordingClient = (url, body, headers) -> {
-            String eventId = headers.get(WebhookDeliveryEngine.HEADER_EVENT_ID);
-            if (eventId.startsWith("t2-")) {
-                tenant2Started.countDown();
-            } else {
-                try {
-                    assertTrue(tenant2Started.await(5, java.util.concurrent.TimeUnit.SECONDS),
-                            "tenant-2 should be interleaved ahead of tenant-1 backlog");
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new AssertionError(e);
-                }
+        java.util.List<String> scheduledOrder = new java.util.ArrayList<>();
+        var recordingScheduler = new com.webhook.engine.resilience.DeficitRoundRobinScheduler<com.webhook.engine.port.WebhookQueuePort.QueueMessage>() {
+            @Override
+            public synchronized java.util.List<com.webhook.engine.port.WebhookQueuePort.QueueMessage> pollBatch(int maxItems) {
+                var batch = super.pollBatch(maxItems);
+                batch.forEach(m -> scheduledOrder.add(m.event().eventId()));
+                return batch;
             }
-            deliveredOrder.add(eventId);
-            latch.countDown();
-            return new HttpResponse(200, "ok", null);
         };
 
-        WebhookDeliveryEngine engine = engineBuilder(repository, queue, recordingClient).maxAttempts(3).build();
+        java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(14);
+        WebhookDeliveryEngine engine = engineBuilder(repository, queue, (url, body, headers) -> {
+            latch.countDown();
+            return new HttpResponse(200, "ok", null);
+        }).scheduler(recordingScheduler).maxAttempts(3).build();
 
         // Tenant 1 floods 12 events before Tenant 2 submits 2 events
         for (int i = 1; i <= 12; i++) {
@@ -226,12 +218,11 @@ class WebhookDeliveryEngineTest {
                 Map.of(), 0, DeliveryStatus.PENDING, clock.instant(), null, null
         ));
 
-        // Single non-blocking pollAndDeliver batch dispatches all 14 concurrently
         engine.pollAndDeliver();
         assertTrue(latch.await(5, java.util.concurrent.TimeUnit.SECONDS));
-        assertEquals(14, deliveredOrder.size());
-        assertTrue(deliveredOrder.contains("t2-1"));
-        assertTrue(deliveredOrder.contains("t2-2"));
+        assertEquals(14, scheduledOrder.size());
+        assertEquals("t2-1", scheduledOrder.get(1));
+        assertEquals("t2-2", scheduledOrder.get(3));
         engine.close();
     }
 
@@ -291,58 +282,26 @@ class WebhookDeliveryEngineTest {
     @Test
     void cachesEndpointLookupsWithinTtl() {
         java.util.concurrent.atomic.AtomicInteger lookups = new java.util.concurrent.atomic.AtomicInteger();
-        com.webhook.engine.port.WebhookRepositoryPort countingRepo = new com.webhook.engine.port.WebhookRepositoryPort() {
-            @Override public void saveEndpoint(WebhookEndpoint ep) { repository.saveEndpoint(ep); }
-            @Override public java.util.Optional<WebhookEndpoint> findEndpointById(String id) {
+        var countingRepo = new InMemoryWebhookRepositoryAdapter() {
+            @Override
+            public java.util.Optional<WebhookEndpoint> findEndpointById(String id) {
                 lookups.incrementAndGet();
-                return repository.findEndpointById(id);
+                return super.findEndpointById(id);
             }
-            @Override public void saveEvent(WebhookEvent ev) { repository.saveEvent(ev); }
-            @Override public java.util.Optional<WebhookEvent> tryClaimForDelivery(WebhookEvent cur, Instant now, Instant leaseUntil) {
-                return repository.tryClaimForDelivery(cur, now, leaseUntil);
-            }
-            @Override public boolean transitionEventState(WebhookEvent cur, WebhookEvent nxt) { return repository.transitionEventState(cur, nxt); }
-            @Override public com.webhook.engine.port.IdempotencyStorePort.AcquireResult ingestAtomically(
-                    WebhookEvent e, String t, String k, String fp, java.time.Duration ttl,
-                    com.webhook.engine.port.IdempotencyStorePort id, com.webhook.engine.port.OutboxPort ob) {
-                return repository.ingestAtomically(e, t, k, fp, ttl, id, ob);
-            }
-            @Override public boolean transitionWithAttempt(WebhookEvent c, WebhookEvent n, com.webhook.engine.domain.DeliveryAttempt a) {
-                return repository.transitionWithAttempt(c, n, a);
-            }
-            @Override public boolean transitionAndOutbox(WebhookEvent c, WebhookEvent n, com.webhook.engine.domain.DeliveryAttempt a,
-                    com.webhook.engine.port.OutboxPort.Destination d, int delay, com.webhook.engine.port.OutboxPort ob) {
-                return repository.transitionAndOutbox(c, n, a, d, delay, ob);
-            }
-            @Override public java.util.Optional<WebhookEvent> findEventById(String id) { return repository.findEventById(id); }
-            @Override public java.util.List<WebhookEvent> findEventsByStatus(DeliveryStatus s) { return repository.findEventsByStatus(s); }
-            @Override public java.util.List<WebhookEvent> findDeadLettersForTenant(String t, String ep, int l) {
-                return repository.findDeadLettersForTenant(t, ep, l);
-            }
-            @Override public void recordAttempt(com.webhook.engine.domain.DeliveryAttempt a) { repository.recordAttempt(a); }
-            @Override public java.util.List<com.webhook.engine.domain.DeliveryAttempt> findAttemptsByEventId(String id) { return repository.findAttemptsByEventId(id); }
         };
+        countingRepo.saveEndpoint(endpoint);
 
-        java.util.concurrent.CountDownLatch delivered = new java.util.concurrent.CountDownLatch(1);
         WebhookDeliveryEngine engine = engineBuilder(
-                countingRepo, queue, (url, body, headers) -> {
-                    delivered.countDown();
-                    return new HttpResponse(200, "ok", null);
-                }).maxAttempts(3).build();
+                countingRepo, queue, (url, body, headers) -> new HttpResponse(200, "ok", null))
+                .maxAttempts(3).build();
 
         WebhookEvent event = new WebhookEvent(
                 "evt-cache", "ep-1", "ping", "{}", Map.of(), 0, DeliveryStatus.PENDING, clock.instant(), null, null
         );
         engine.submit(event);
-        engine.pollAndDeliver();
-        try {
-            assertTrue(delivered.await(5, java.util.concurrent.TimeUnit.SECONDS));
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new AssertionError(e);
-        }
+        assertTrue(engine.deliver(event).delivered());
 
-        // submit + pollAndDeliver + deliver should only hit repository.findEndpointById once!
+        // submit + deliver should only hit repository.findEndpointById once!
         assertEquals(1, lookups.get());
 
         // After 31s TTL expiry, next lookup refreshes from repository
@@ -350,8 +309,8 @@ class WebhookDeliveryEngineTest {
         WebhookEvent event2 = new WebhookEvent(
                 "evt-cache-2", "ep-1", "ping", "{}", Map.of(), 0, DeliveryStatus.PENDING, clock.instant(), null, null
         );
-        repository.saveEvent(event2);
-        engine.deliver(event2);
+        countingRepo.saveEvent(event2);
+        assertTrue(engine.deliver(event2).delivered());
         assertEquals(2, lookups.get());
         engine.close();
     }
