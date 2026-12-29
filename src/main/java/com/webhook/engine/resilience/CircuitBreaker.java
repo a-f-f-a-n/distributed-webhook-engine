@@ -27,10 +27,6 @@ public class CircuitBreaker {
     private final Clock clock;
     private final ConcurrentMap<String, EndpointCircuit> circuits = new ConcurrentHashMap<>();
 
-    public CircuitBreaker(int failureThreshold, Duration openDuration, int halfOpenSuccessThreshold) {
-        this(failureThreshold, openDuration, halfOpenSuccessThreshold, Clock.systemUTC());
-    }
-
     public CircuitBreaker(int failureThreshold, Duration openDuration, int halfOpenSuccessThreshold, Clock clock) {
         this(failureThreshold, 1.0, failureThreshold, openDuration, halfOpenSuccessThreshold, clock);
     }

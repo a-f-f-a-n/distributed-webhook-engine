@@ -45,10 +45,6 @@ public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort, Auto
     private final Duration totalDeadline;
     private final ScheduledExecutorService deadlineScheduler;
 
-    public JavaHttpWebhookClientAdapter(Duration connectTimeout, Duration requestTimeout) {
-        this(connectTimeout, requestTimeout, new UrlValidator(false));
-    }
-
     public JavaHttpWebhookClientAdapter(Duration connectTimeout, Duration requestTimeout, UrlValidator urlValidator) {
         this.urlValidator = urlValidator;
         this.totalDeadline = connectTimeout.plus(requestTimeout).plusSeconds(1);

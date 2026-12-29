@@ -17,7 +17,6 @@ import com.webhook.engine.resilience.CircuitBreaker;
 import com.webhook.engine.resilience.DeficitRoundRobinScheduler;
 import com.webhook.engine.resilience.ExponentialBackoffJitter;
 import com.webhook.engine.resilience.RateLimiter;
-import com.webhook.engine.resilience.TokenBucketRateLimiter;
 import com.webhook.engine.security.HmacSigner;
 import com.webhook.engine.security.SecretEncryptor;
 import io.micrometer.core.instrument.Counter;
@@ -106,8 +105,8 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         this.queue = Objects.requireNonNull(b.queue, "queue must not be null");
         this.httpClient = Objects.requireNonNull(b.httpClient, "httpClient must not be null");
         this.clock = Objects.requireNonNull(b.clock, "clock must not be null");
-        this.hmacSigner = b.hmacSigner != null ? b.hmacSigner : new HmacSigner();
-        this.rateLimiter = b.rateLimiter != null ? b.rateLimiter : new TokenBucketRateLimiter(this.clock);
+        this.hmacSigner = Objects.requireNonNull(b.hmacSigner, "hmacSigner must not be null");
+        this.rateLimiter = Objects.requireNonNull(b.rateLimiter, "rateLimiter must not be null");
         this.circuitBreaker = Objects.requireNonNull(b.circuitBreaker, "circuitBreaker must not be null");
         this.backoff = Objects.requireNonNull(b.backoff, "backoff must not be null");
         this.scheduler = b.scheduler != null ? b.scheduler : new DeficitRoundRobinScheduler<>();
@@ -516,7 +515,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
 
         Duration delay = overrideDelay != null
                 ? overrideDelay
-                : backoff.nextDelay(nextAttemptCount - 1 < 0 ? 0 : nextAttemptCount - 1);
+                : backoff.nextDelay(nextAttemptCount - 1);
         int delaySeconds = delay.isZero()
                 ? 0
                 : (int) Math.min(900L, Math.max(1L, (delay.toMillis() + 999L) / 1000L));

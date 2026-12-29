@@ -58,8 +58,6 @@ public interface WebhookRepositoryPort {
 
     Optional<WebhookEvent> findEventById(String eventId);
 
-    List<WebhookEvent> findEventsByStatus(DeliveryStatus status);
-
     List<WebhookEvent> findDeadLettersForTenant(String tenantId, String endpointIdFilter, int limit);
 
     void recordAttempt(DeliveryAttempt attempt);

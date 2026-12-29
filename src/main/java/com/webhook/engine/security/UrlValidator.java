@@ -63,9 +63,6 @@ public class UrlValidator {
 
     public InetAddress[] resolveAndValidateAll(String host) throws UnknownHostException {
         InetAddress[] addresses = InetAddress.getAllByName(host);
-        if (addresses.length == 0) {
-            throw new UnknownHostException("Unable to resolve host: " + host);
-        }
         if (!allowPrivateTargets) {
             for (InetAddress addr : addresses) {
                 if (isBlockedAddress(addr)) {

@@ -7,7 +7,6 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.filter.OncePerRequestFilter;
-import org.springframework.web.util.UrlPathHelper;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -50,12 +49,6 @@ public class ApiKeyAuthFilter extends OncePerRequestFilter {
                 .toList();
         this.apiRequestsPerSecond = apiRequestsPerSecond;
         this.apiBurstCapacity = apiBurstCapacity;
-    }
-
-    @Override
-    protected boolean shouldNotFilter(HttpServletRequest request) {
-        String path = UrlPathHelper.defaultInstance.getPathWithinApplication(request);
-        return !(path.equals("/api/v1") || path.startsWith("/api/v1/"));
     }
 
     @Override

@@ -152,8 +152,7 @@ public class InMemoryWebhookRepositoryAdapter implements WebhookRepositoryPort {
         return Optional.ofNullable(events.get(eventId));
     }
 
-    @Override
-    public List<WebhookEvent> findEventsByStatus(DeliveryStatus status) {
+    private List<WebhookEvent> findEventsByStatus(DeliveryStatus status) {
         return events.values().stream()
                 .filter(e -> e.status() == status)
                 .toList();

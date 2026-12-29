@@ -24,10 +24,6 @@ public class InMemoryIdempotencyStoreAdapter implements IdempotencyStorePort {
     private final int maxEntries;
     private final ConcurrentMap<Key, Entry> entries = new ConcurrentHashMap<>();
 
-    public InMemoryIdempotencyStoreAdapter() {
-        this(Clock.systemUTC(), DEFAULT_MAX_ENTRIES);
-    }
-
     public InMemoryIdempotencyStoreAdapter(Clock clock) {
         this(clock, DEFAULT_MAX_ENTRIES);
     }

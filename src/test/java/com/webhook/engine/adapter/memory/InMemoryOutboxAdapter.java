@@ -43,10 +43,6 @@ public class InMemoryOutboxAdapter implements OutboxPort {
     private final Clock clock;
     private final WebhookRepositoryPort repository;
 
-    public InMemoryOutboxAdapter() {
-        this(Clock.systemUTC(), null);
-    }
-
     public InMemoryOutboxAdapter(Clock clock) {
         this(clock, null);
     }

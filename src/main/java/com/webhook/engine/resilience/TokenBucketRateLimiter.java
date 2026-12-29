@@ -16,10 +16,6 @@ public class TokenBucketRateLimiter implements RateLimiter {
     private final Clock clock;
     private final ConcurrentMap<String, Bucket> buckets = new ConcurrentHashMap<>();
 
-    public TokenBucketRateLimiter() {
-        this(Clock.systemUTC());
-    }
-
     public TokenBucketRateLimiter(Clock clock) {
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
     }

@@ -249,15 +249,6 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
     }
 
     @Override
-    public List<WebhookEvent> findEventsByStatus(DeliveryStatus status) {
-        return jdbc.query(
-                "SELECT " + EVENT_COLUMNS + " FROM webhook_events WHERE status = ?",
-                eventMapper(),
-                status.name()
-        );
-    }
-
-    @Override
     public List<WebhookEvent> findDeadLettersForTenant(String tenantId, String endpointIdFilter, int limit) {
         StringBuilder sql = new StringBuilder("""
                 SELECT e.event_id, e.endpoint_id, e.event_type, e.payload, e.headers_json,

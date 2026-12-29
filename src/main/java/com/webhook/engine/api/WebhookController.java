@@ -206,7 +206,7 @@ public class WebhookController {
     }
 
     private static boolean isValidHeaderName(String key) {
-        if (key == null || key.isEmpty() || key.length() > MAX_HEADER_KEY_LENGTH) {
+        if (key.isEmpty() || key.length() > MAX_HEADER_KEY_LENGTH) {
             return false;
         }
         for (int i = 0; i < key.length(); i++) {
