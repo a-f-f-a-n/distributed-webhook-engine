@@ -25,9 +25,11 @@ class JavaHttpWebhookClientAdapterTest {
     private HttpServer server;
     private ExecutorService serverExecutor;
     private int port;
+    private java.util.List<Integer> chunkedClientPorts;
 
     @BeforeEach
     void startServer() throws Exception {
+        chunkedClientPorts = new java.util.concurrent.CopyOnWriteArrayList<>();
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         serverExecutor = Executors.newCachedThreadPool();
         server.setExecutor(serverExecutor);
@@ -35,6 +37,13 @@ class JavaHttpWebhookClientAdapterTest {
         server.createContext("/ok", exchange -> {
             byte[] resp = "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
             exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        server.createContext("/chunked-ok", exchange -> {
+            chunkedClientPorts.add(exchange.getRemoteAddress().getPort());
+            byte[] resp = "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, 0);
             exchange.getResponseBody().write(resp);
             exchange.close();
         });
@@ -155,6 +164,23 @@ class JavaHttpWebhookClientAdapterTest {
             assertEquals(200, response.statusCode());
             assertEquals(null, response.body());
             assertTrue(elapsedMs < 2000, "Expected 2xx to return without reading slow body, took " + elapsedMs + "ms");
+        }
+    }
+
+    @Test
+    void reusesKeepAliveConnectionForChunked2xxResponses() throws Exception {
+        try (JavaHttpWebhookClientAdapter client = new JavaHttpWebhookClientAdapter(
+                Duration.ofSeconds(2), Duration.ofSeconds(2), new UrlValidator(true))) {
+            HttpResponse first = client.post("http://127.0.0.1:" + port + "/chunked-ok", "{\"seq\":1}", Map.of());
+            HttpResponse second = client.post("http://127.0.0.1:" + port + "/chunked-ok", "{\"seq\":2}", Map.of());
+
+            assertEquals(200, first.statusCode());
+            assertEquals(null, first.body());
+            assertEquals(200, second.statusCode());
+            assertEquals(null, second.body());
+            assertEquals(2, chunkedClientPorts.size());
+            assertEquals(chunkedClientPorts.get(0), chunkedClientPorts.get(1),
+                    "Expected HTTP keep-alive connection reuse for chunked 2xx responses, got ports " + chunkedClientPorts);
         }
     }
 }

@@ -1,6 +1,7 @@
 package com.webhook.engine.adapter.http;
 
 import com.webhook.engine.port.WebhookHttpClientPort;
+import com.webhook.engine.resilience.HashedTimingWheel;
 import com.webhook.engine.security.UrlValidator;
 import org.apache.hc.client5.http.DnsResolver;
 import org.apache.hc.client5.http.classic.methods.HttpPost;
@@ -23,16 +24,13 @@ import java.nio.charset.StandardCharsets;
 import java.security.Security;
 import java.time.Duration;
 import java.util.Map;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort, AutoCloseable {
 
     private static final int MAX_RESPONSE_BYTES = 16 * 1024;
     private static final int MAX_DRAIN_2XX_BYTES = 4096;
+    private static final long DRAIN_2XX_TIMEOUT_MS = 150L;
     private static final int MAX_CONN_TOTAL = 128;
     private static final int MAX_CONN_PER_ROUTE = 32;
 
@@ -43,16 +41,12 @@ public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort, Auto
     private final CloseableHttpClient httpClient;
     private final UrlValidator urlValidator;
     private final Duration totalDeadline;
-    private final ScheduledExecutorService deadlineScheduler;
+    private final HashedTimingWheel deadlineWheel;
 
     public JavaHttpWebhookClientAdapter(Duration connectTimeout, Duration requestTimeout, UrlValidator urlValidator) {
         this.urlValidator = urlValidator;
         this.totalDeadline = connectTimeout.plus(requestTimeout).plusSeconds(1);
-        this.deadlineScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "webhook-http-deadline");
-            t.setDaemon(true);
-            return t;
-        });
+        this.deadlineWheel = new HashedTimingWheel(20, 512, "webhook-http-deadline");
         DnsResolver pinningResolver = new DnsResolver() {
             @Override
             public InetAddress[] resolve(String host) throws UnknownHostException {
@@ -111,10 +105,10 @@ public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort, Auto
         });
 
         AtomicBoolean deadlineExceeded = new AtomicBoolean(false);
-        ScheduledFuture<?> deadlineFuture = deadlineScheduler.schedule(() -> {
+        HashedTimingWheel.Timeout deadlineTimeout = deadlineWheel.schedule(() -> {
             deadlineExceeded.set(true);
             post.abort();
-        }, totalDeadline.toMillis(), TimeUnit.MILLISECONDS);
+        }, totalDeadline.toMillis());
 
         try {
             return httpClient.execute(post, response -> {
@@ -123,10 +117,18 @@ public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort, Auto
                     var entity = response.getEntity();
                     if (entity != null) {
                         long contentLength = entity.getContentLength();
-                        if (contentLength > 0 && contentLength <= MAX_DRAIN_2XX_BYTES) {
-                            readBounded(entity.getContent(), post);
-                        } else if (contentLength != 0) {
+                        if (contentLength > MAX_DRAIN_2XX_BYTES) {
                             post.abort();
+                        } else if (contentLength != 0) {
+                            HashedTimingWheel.Timeout drainTimeout =
+                                    deadlineWheel.schedule(post::abort, DRAIN_2XX_TIMEOUT_MS);
+                            try {
+                                drainBounded2xx(entity.getContent(), post);
+                            } catch (IOException ignored) {
+                                post.abort();
+                            } finally {
+                                drainTimeout.cancel();
+                            }
                         }
                     }
                     return new HttpResponse(code, null, null);
@@ -142,15 +144,33 @@ public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort, Auto
             }
             return new HttpResponse(0, null, e.getMessage());
         } finally {
-            deadlineFuture.cancel(false);
+            deadlineTimeout.cancel();
         }
     }
 
     @PreDestroy
     @Override
     public void close() throws IOException {
-        deadlineScheduler.shutdownNow();
+        deadlineWheel.close();
         httpClient.close();
+    }
+
+    private void drainBounded2xx(InputStream in, HttpPost post) throws IOException {
+        if (in == null) {
+            return;
+        }
+        try (in) {
+            byte[] buf = new byte[1024];
+            int total = 0;
+            int read;
+            while ((read = in.read(buf)) != -1) {
+                total += read;
+                if (total > MAX_DRAIN_2XX_BYTES) {
+                    post.abort();
+                    return;
+                }
+            }
+        }
     }
 
     private String readBounded(InputStream in, HttpPost post) throws IOException {
