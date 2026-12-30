@@ -78,9 +78,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
     private final int maxInFlight;
     private final java.util.concurrent.ConcurrentLinkedQueue<String> pendingAcks =
             new java.util.concurrent.ConcurrentLinkedQueue<>();
-    private final com.webhook.engine.resilience.AdaptiveEndpointController endpointController =
-            new com.webhook.engine.resilience.AdaptiveEndpointController(
-                    MAX_IN_FLIGHT_PER_ENDPOINT, 2, MAX_IN_FLIGHT_PER_ENDPOINT * 2);
+    private final com.webhook.engine.resilience.AdaptiveEndpointController endpointController;
     private final ExecutorService deliveryExecutor =
             Executors.newVirtualThreadPerTaskExecutor();
     private final OutboxPort outbox;
@@ -123,6 +121,12 @@ public class WebhookDeliveryEngine implements AutoCloseable {
     private final Counter dlqCounter;
     private final Counter rateLimitedCounter;
     private final Counter circuitOpenCounter;
+    private final Counter deferredConcurrencyCounter;
+    private final Counter deferredPrematureRetryCounter;
+    private final Counter pollsCounter;
+    private final Counter polledMessagesCounter;
+    private final Counter visibilityRescheduleCallsCounter;
+    private final Counter visibilityRescheduleItemsCounter;
     private final Timer deliveryTimer;
     private final Timer endToEndLatencyTimer;
 
@@ -162,17 +166,45 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         this.maxEventAge = b.maxEventAge;
 
         MeterRegistry registry = b.meterRegistry != null ? b.meterRegistry : new SimpleMeterRegistry();
+        this.endpointController = b.endpointController != null
+                ? b.endpointController
+                : new com.webhook.engine.resilience.AdaptiveEndpointController(
+                        MAX_IN_FLIGHT_PER_ENDPOINT, 2, MAX_IN_FLIGHT_PER_ENDPOINT * 2, registry);
         this.successCounter = registry.counter("webhook.delivery.success");
         this.failureCounter = registry.counter("webhook.delivery.failure");
         this.dlqCounter = registry.counter("webhook.delivery.dlq");
         this.rateLimitedCounter = registry.counter("webhook.delivery.rate_limited");
         this.circuitOpenCounter = registry.counter("webhook.delivery.circuit_open");
+        this.deferredConcurrencyCounter = registry.counter("webhook.delivery.deferred.concurrency");
+        this.deferredPrematureRetryCounter = registry.counter("webhook.delivery.deferred.premature_retry");
+        this.pollsCounter = registry.counter("webhook.delivery.polls");
+        this.polledMessagesCounter = registry.counter("webhook.delivery.polled_messages");
+        this.visibilityRescheduleCallsCounter = registry.counter("webhook.delivery.visibility_reschedule.calls");
+        this.visibilityRescheduleItemsCounter = registry.counter("webhook.delivery.visibility_reschedule.items");
         this.deliveryTimer = Timer.builder("webhook.delivery.latency")
+                .minimumExpectedValue(Duration.ofMillis(1))
+                .maximumExpectedValue(Duration.ofSeconds(15))
                 .publishPercentileHistogram()
                 .register(registry);
         this.endToEndLatencyTimer = Timer.builder("webhook.delivery.e2e.latency")
                 .description("End-to-end latency from event ingestion or replay start to successful delivery")
-                .publishPercentileHistogram()
+                .serviceLevelObjectives(
+                        Duration.ofMillis(50),
+                        Duration.ofMillis(100),
+                        Duration.ofMillis(250),
+                        Duration.ofMillis(500),
+                        Duration.ofSeconds(1),
+                        Duration.ofSeconds(2),
+                        Duration.ofSeconds(5),
+                        Duration.ofSeconds(10),
+                        Duration.ofSeconds(20),
+                        Duration.ofSeconds(30),
+                        Duration.ofSeconds(60),
+                        Duration.ofSeconds(90),
+                        Duration.ofSeconds(120),
+                        Duration.ofSeconds(180),
+                        Duration.ofSeconds(300),
+                        Duration.ofSeconds(600))
                 .register(registry);
         Gauge.builder("webhook.delivery.in_flight", this.inFlightSemaphore,
                 sem -> this.maxInFlight - sem.availablePermits())
@@ -199,6 +231,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         private OutboxPort outbox;
         private SecretEncryptor secretEncryptor;
         private MeterRegistry meterRegistry;
+        private com.webhook.engine.resilience.AdaptiveEndpointController endpointController;
         private int maxAttempts = 5;
         private int maxInFlightDeliveries = DEFAULT_MAX_IN_FLIGHT;
         private Duration deliveryLeaseDuration = DEFAULT_DELIVERY_LEASE;
@@ -223,6 +256,10 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         public Builder outbox(OutboxPort outbox) { this.outbox = outbox; return this; }
         public Builder secretEncryptor(SecretEncryptor secretEncryptor) { this.secretEncryptor = secretEncryptor; return this; }
         public Builder meterRegistry(MeterRegistry meterRegistry) { this.meterRegistry = meterRegistry; return this; }
+        public Builder endpointController(com.webhook.engine.resilience.AdaptiveEndpointController endpointController) {
+            this.endpointController = endpointController;
+            return this;
+        }
         public Builder maxAttempts(int maxAttempts) { this.maxAttempts = maxAttempts; return this; }
         public Builder maxInFlightDeliveries(int maxInFlightDeliveries) { this.maxInFlightDeliveries = maxInFlightDeliveries; return this; }
         public Builder deliveryLeaseDuration(Duration deliveryLeaseDuration) { this.deliveryLeaseDuration = deliveryLeaseDuration; return this; }
@@ -293,7 +330,11 @@ public class WebhookDeliveryEngine implements AutoCloseable {
             return;
         }
         int batchLimit = Math.min(maxInFlight, availablePermits);
+        pollsCounter.increment();
         List<QueueMessage> polled = queue.poll(batchLimit);
+        if (!polled.isEmpty()) {
+            polledMessagesCounter.increment(polled.size());
+        }
         for (QueueMessage msg : polled) {
             String tenantKey = resolveEndpoint(msg.event().endpointId())
                     .map(WebhookEndpoint::tenantId)
@@ -367,6 +408,12 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         }
     }
 
+    private boolean recordVisibilityReschedule(String receiptHandle, int delaySeconds) {
+        visibilityRescheduleCallsCounter.increment();
+        visibilityRescheduleItemsCounter.increment();
+        return queue.rescheduleVisibility(receiptHandle, delaySeconds);
+    }
+
     @PreDestroy
     @Override
     public void close() {
@@ -403,17 +450,19 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         }
 
         if (current.nextAttemptAt() != null && current.nextAttemptAt().isAfter(now)) {
+            deferredPrematureRetryCounter.increment();
             if (receiptHandle != null) {
                 long remainingSeconds = Math.max(1L,
                         (Duration.between(now, current.nextAttemptAt()).toMillis() + 999L) / 1000L);
-                queue.rescheduleVisibility(receiptHandle, (int) Math.min(900L, remainingSeconds));
+                recordVisibilityReschedule(receiptHandle, (int) Math.min(900L, remainingSeconds));
             }
             return DeliveryResult.deferred("Not yet due for retry");
         }
 
         if (!endpointController.tryAcquireSlot(current.endpointId())) {
+            deferredConcurrencyCounter.increment();
             if (receiptHandle != null) {
-                queue.rescheduleVisibility(receiptHandle, 1);
+                recordVisibilityReschedule(receiptHandle, 1);
             }
             log.debug("Endpoint {} reached per-endpoint concurrency limit ({}); deferring event {}",
                     current.endpointId(), endpointController.currentConcurrencyLimit(current.endpointId()), current.eventId());
@@ -446,7 +495,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
             if (!circuitBreaker.allowRequest(endpoint.id())) {
                 circuitOpenCounter.increment();
                 int openSeconds = (int) Math.max(1L, circuitBreaker.getOpenDuration().toSeconds());
-                if (receiptHandle != null && queue.rescheduleVisibility(receiptHandle, openSeconds)) {
+                if (receiptHandle != null && recordVisibilityReschedule(receiptHandle, openSeconds)) {
                     return DeliveryResult.deferred("Circuit breaker OPEN for endpoint " + endpoint.id());
                 }
                 WebhookEvent claimed = repository.tryClaimForDelivery(current, now, now.plus(deliveryLeaseDuration)).orElse(null);
@@ -467,7 +516,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
                     long delayMillis = 1000L + ThreadLocalRandom.current().nextLong(500);
                     Duration delay = Duration.ofMillis(delayMillis);
                     int sqsDelaySeconds = (int) Math.ceil(delayMillis / 1000.0);
-                    if (receiptHandle != null && queue.rescheduleVisibility(receiptHandle, sqsDelaySeconds)) {
+                    if (receiptHandle != null && recordVisibilityReschedule(receiptHandle, sqsDelaySeconds)) {
                         return DeliveryResult.deferred("Rate limit exceeded");
                     }
                     WebhookEvent claimed = repository.tryClaimForDelivery(current, now, now.plus(deliveryLeaseDuration)).orElse(null);

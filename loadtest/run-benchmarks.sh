@@ -16,6 +16,9 @@ fi
 RUN_AFTER="${RUN_AFTER:-1}"
 RUN_MIXED="${RUN_MIXED:-1}"
 RUN_HORIZONTAL="${RUN_HORIZONTAL:-1}"
+RUN_UNCAPPED="${RUN_UNCAPPED:-0}"
+UNCAPPED_DURATION="${UNCAPPED_DURATION:-30s}"
+EXTRA_APP_ARGS="${EXTRA_APP_ARGS:-}"
 HEAD_SHA="$(git -C "${ROOT_DIR}" rev-parse --short HEAD)"
 
 mkdir -p "${RESULTS_DIR}"
@@ -146,11 +149,17 @@ run_k6_and_drain() {
   local jar="$3"
   local script="$4"
   local out_file="$5"
-  shift 5
+  local app_extra_args="$6"
+  shift 6
 
   reset_infra
   start_receiver
-  APP_PID_1="$(start_app "${jar}" 8080 8081 "${TMP_DIR}/${label}.log")"
+  local -a extra_args=()
+  if [[ -n "${app_extra_args}" ]]; then
+    # shellcheck disable=SC2206
+    extra_args=( ${app_extra_args} )
+  fi
+  APP_PID_1="$(start_app "${jar}" 8080 8081 "${TMP_DIR}/${label}.log" "${extra_args[@]}")"
 
   local k6_summary="${TMP_DIR}/${label}-k6.json"
   local k6_exit=0
@@ -251,23 +260,28 @@ PY
     --attribute-names ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible ApproximateNumberOfMessagesDelayed \
     >"${TMP_DIR}/${label}-sqs.json" 2>/dev/null || echo '{}' >"${TMP_DIR}/${label}-sqs.json"
 
-  python3 - "${git_sha}" "${label}" "${outbox_drain_ms}" "${drain_elapsed_ms}" "${drain_status}" "${expected}" "${k6_exit}" \
+  local rss_kb=""
+  if [[ -n "${APP_PID_1}" ]] && [[ -r "/proc/${APP_PID_1}/status" ]]; then
+    rss_kb="$(awk '/^VmRSS:/ {print $2}' "/proc/${APP_PID_1}/status" 2>/dev/null || true)"
+  fi
+
+  python3 - "${git_sha}" "${label}" "${outbox_drain_ms}" "${drain_elapsed_ms}" "${drain_status}" "${expected}" "${k6_exit}" "${rss_kb}" \
     "${k6_summary}" "${TMP_DIR}/${label}-receiver.json" \
     "${TMP_DIR}/${label}-outbox-default.json" "${TMP_DIR}/${label}-outbox-b.json" \
     "${TMP_DIR}/${label}-prom.txt" "${TMP_DIR}/${label}-db.txt" "${TMP_DIR}/${label}-sqs.json" "${out_file}" <<'PY'
 import json, re, sys, datetime
 
-git_sha, label, ob_ms_raw, drain_elapsed_ms, drain_status, expected, k6_exit = (
-    sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5], int(sys.argv[6]), int(sys.argv[7])
+git_sha, label, ob_ms_raw, drain_elapsed_ms, drain_status, expected, k6_exit, rss_kb_raw = (
+    sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5], int(sys.argv[6]), int(sys.argv[7]), sys.argv[8]
 )
-k6 = json.load(open(sys.argv[8]))
-recv = json.load(open(sys.argv[9]))
-ob_def = json.load(open(sys.argv[10]))
-ob_b = json.load(open(sys.argv[11]))
-prom_text = open(sys.argv[12]).read()
-db_text = open(sys.argv[13]).read()
-sqs_raw = json.load(open(sys.argv[14]))
-out_path = sys.argv[15]
+k6 = json.load(open(sys.argv[9]))
+recv = json.load(open(sys.argv[10]))
+ob_def = json.load(open(sys.argv[11]))
+ob_b = json.load(open(sys.argv[12]))
+prom_text = open(sys.argv[13]).read()
+db_text = open(sys.argv[14]).read()
+sqs_raw = json.load(open(sys.argv[15]))
+out_path = sys.argv[16]
 
 db_counts = {"DELIVERED": 0, "DEAD_LETTER": 0, "PENDING": 0, "RETRY_SCHEDULED": 0}
 for line in db_text.splitlines():
@@ -288,14 +302,25 @@ def pick(pattern):
     m = re.search(pattern, prom_text, re.M)
     return float(m.group(1)) if m else None
 
+def pick_sum(pattern):
+    matches = [float(m.group(1)) for m in re.finditer(pattern, prom_text, re.M)]
+    return sum(matches) if matches else None
+
 metrics = k6.get("metrics", {})
 def mval(name, key):
     return metrics.get(name, {}).get(key)
 
-heap_bytes = sum(
-    float(m.group(1))
-    for m in re.finditer(r'^jvm_memory_used_bytes\{[^}]*area="heap"[^}]*\}\s+([0-9.eE+-]+)$', prom_text, re.M)
-)
+heap_bytes = pick_sum(r'^jvm_memory_used_bytes\{[^}]*area="heap"[^}]*\}\s+([0-9.eE+-]+)$')
+old_gen_bytes = pick_sum(r'^jvm_memory_used_bytes\{[^}]*id="G1 Old Gen"[^}]*\}\s+([0-9.eE+-]+)$')
+eden_bytes = pick_sum(r'^jvm_memory_used_bytes\{[^}]*id="G1 Eden Space"[^}]*\}\s+([0-9.eE+-]+)$')
+gc_alloc_bytes = pick_sum(r'^jvm_gc_memory_allocated_bytes_total(?:\{[^}]*\})?\s+([0-9.eE+-]+)$')
+gc_pause_count = pick_sum(r'^jvm_gc_pause_seconds_count\{[^}]*\}\s+([0-9.eE+-]+)$')
+gc_pause_sum = pick_sum(r'^jvm_gc_pause_seconds_sum\{[^}]*\}\s+([0-9.eE+-]+)$')
+
+def to_mib(val):
+    return round(val / (1024 * 1024), 2) if val is not None and val > 0 else (0.0 if val == 0 else None)
+
+rss_mib = round(int(rss_kb_raw) / 1024.0, 2) if rss_kb_raw.strip().isdigit() else None
 
 drain_elapsed_sec = round(drain_elapsed_ms / 1000.0, 2)
 outbox_drain_sec = round(int(ob_ms_raw) / 1000.0, 2) if ob_ms_raw else None
@@ -333,13 +358,35 @@ result = {
         "deliveryDlq": pick(r'^webhook_delivery_dlq_total\s+([0-9.eE+-]+)$'),
         "deliveryRateLimited": pick(r'^webhook_delivery_rate_limited_total\s+([0-9.eE+-]+)$'),
         "deliveryCircuitOpen": pick(r'^webhook_delivery_circuit_open_total\s+([0-9.eE+-]+)$'),
+        "endpointSlotRejected": pick(r'^webhook_delivery_endpoint_slot_rejected_total\s+([0-9.eE+-]+)$'),
+        "vegasIncrease": pick(r'^webhook_delivery_vegas_increase_total\s+([0-9.eE+-]+)$'),
+        "vegasDecreaseLatency": pick(r'^webhook_delivery_vegas_decrease_latency_total\s+([0-9.eE+-]+)$'),
+        "vegasDecreaseFailure": pick(r'^webhook_delivery_vegas_decrease_failure_total\s+([0-9.eE+-]+)$'),
+        "vegasMinLimit": pick(r'^webhook_delivery_vegas_min_concurrency_limit\s+([0-9.eE+-]+)$'),
+        "vegasAvgLimit": pick(r'^webhook_delivery_vegas_avg_concurrency_limit\s+([0-9.eE+-]+)$'),
+        "deferredConcurrency": pick(r'^webhook_delivery_deferred_concurrency_total\s+([0-9.eE+-]+)$'),
+        "deferredPrematureRetry": pick(r'^webhook_delivery_deferred_premature_retry_total\s+([0-9.eE+-]+)$'),
+        "pollsTotal": pick(r'^webhook_delivery_polls_total\s+([0-9.eE+-]+)$'),
+        "polledMessagesTotal": pick(r'^webhook_delivery_polled_messages_total\s+([0-9.eE+-]+)$'),
+        "visibilityRescheduleCalls": pick(r'^webhook_delivery_visibility_reschedule_calls_total\s+([0-9.eE+-]+)$'),
+        "visibilityRescheduleItems": pick(r'^webhook_delivery_visibility_reschedule_items_total\s+([0-9.eE+-]+)$'),
         "outboxPending": pick(r'^webhook_outbox_pending\s+([0-9.eE+-]+)$'),
         "outboxFailed": pick(r'^webhook_outbox_failed\s+([0-9.eE+-]+)$'),
         "redisFallback": pick(r'^webhook_ratelimit_redis_fallback_total\s+([0-9.eE+-]+)$'),
         "e2eLatencyCount": pick(r'^webhook_delivery_e2e_latency_seconds_count\s+([0-9.eE+-]+)$'),
         "e2eLatencySumSec": pick(r'^webhook_delivery_e2e_latency_seconds_sum\s+([0-9.eE+-]+)$'),
         "e2eLatencyMaxSec": pick(r'^webhook_delivery_e2e_latency_seconds_max\s+([0-9.eE+-]+)$'),
-        "jvmHeapUsedMiB": round(heap_bytes / (1024 * 1024), 2) if heap_bytes > 0 else None,
+        "jvmHeapUsedMiB": to_mib(heap_bytes),
+        "jvmOldGenUsedMiB": to_mib(old_gen_bytes),
+        "jvmEdenUsedMiB": to_mib(eden_bytes),
+        "jvmGcAllocatedMiB": to_mib(gc_alloc_bytes),
+        "jvmGcPauseCount": gc_pause_count,
+        "jvmGcPauseTotalSec": round(gc_pause_sum, 4) if gc_pause_sum is not None else None,
+        "processRssMiB": rss_mib,
+        "hikariActive": pick(r'^hikaricp_connections_active\{[^}]*\}\s+([0-9.eE+-]+)$'),
+        "hikariIdle": pick(r'^hikaricp_connections_idle\{[^}]*\}\s+([0-9.eE+-]+)$'),
+        "hikariPending": pick(r'^hikaricp_connections_pending\{[^}]*\}\s+([0-9.eE+-]+)$'),
+        "hikariMax": pick(r'^hikaricp_connections_max\{[^}]*\}\s+([0-9.eE+-]+)$'),
     },
 }
 with open(out_path, "w") as f:
@@ -369,7 +416,7 @@ if [[ "${RUN_BEFORE}" == "1" ]] && git -C "${ROOT_DIR}" cat-file -e "${BEFORE_SH
   mvn -f "${BEFORE_WT}/pom.xml" -B -q -DskipTests package
   BEFORE_JAR="$(ls "${BEFORE_WT}"/target/distributed-webhook-engine-*.jar | grep -v '\.original$' | head -n 1)"
   run_k6_and_drain "before-${BEFORE_SHA}" "${BEFORE_SHA}" "${BEFORE_JAR}" \
-    "webhook-load-test.js" "${RESULTS_DIR}/before-${BEFORE_SHA}.json" \
+    "webhook-load-test.js" "${RESULTS_DIR}/before-${BEFORE_SHA}.json" "" \
     -e "BASE_URL=http://127.0.0.1:8080" \
     -e "TARGET_URL=http://127.0.0.1:9999/webhook"
   git -C "${ROOT_DIR}" worktree remove --force "${BEFORE_WT}" >/dev/null
@@ -377,7 +424,7 @@ if [[ "${RUN_BEFORE}" == "1" ]] && git -C "${ROOT_DIR}" cat-file -e "${BEFORE_SH
 fi
 
 HEAD_JAR=""
-if [[ "${RUN_AFTER}" == "1" || "${RUN_MIXED}" == "1" || "${RUN_HORIZONTAL}" == "1" ]]; then
+if [[ "${RUN_AFTER}" == "1" || "${RUN_MIXED}" == "1" || "${RUN_HORIZONTAL}" == "1" || "${RUN_UNCAPPED}" == "1" ]]; then
   echo "[bench] Packaging HEAD (${HEAD_SHA})..."
   mvn -f "${ROOT_DIR}/pom.xml" -B -q -DskipTests package
   HEAD_JAR="$(ls "${ROOT_DIR}"/target/distributed-webhook-engine-*.jar | grep -v '\.original$' | head -n 1)"
@@ -386,7 +433,7 @@ fi
 # Step C: After (HEAD) same load test
 if [[ "${RUN_AFTER}" == "1" ]]; then
   run_k6_and_drain "after-head" "${HEAD_SHA}" "${HEAD_JAR}" \
-    "webhook-load-test.js" "${RESULTS_DIR}/after-head.json" \
+    "webhook-load-test.js" "${RESULTS_DIR}/after-head.json" "${EXTRA_APP_ARGS}" \
     -e "BASE_URL=http://127.0.0.1:8080" \
     -e "TARGET_URL=http://127.0.0.1:9999/webhook"
 fi
@@ -394,7 +441,7 @@ fi
 # Step D: Sustained mixed-receiver resilience benchmark
 if [[ "${RUN_MIXED}" == "1" ]]; then
   run_k6_and_drain "mixed-receiver" "${HEAD_SHA}" "${HEAD_JAR}" \
-    "mixed-receiver-load-test.js" "${RESULTS_DIR}/mixed-receiver.json" \
+    "mixed-receiver-load-test.js" "${RESULTS_DIR}/mixed-receiver.json" "${EXTRA_APP_ARGS}" \
     -e "BASE_URL=http://127.0.0.1:8080" \
     -e "RECEIVER_BASE=http://127.0.0.1:9999" \
     -e "DURATION=${MIXED_DURATION}"
@@ -451,6 +498,19 @@ with open(sys.argv[4], "w") as f:
     f.write("\n")
 print(f"[bench] Saved {sys.argv[4]}")
 PY
+fi
+
+# Step F: Uncapped multi-tenant throughput benchmark (no restrictive endpoint rate caps)
+if [[ "${RUN_UNCAPPED}" == "1" ]]; then
+  UNCAPPED_APP_ARGS="--webhook.security.api-requests-per-second=500 --webhook.security.api-burst-capacity=1000"
+  if [[ -n "${EXTRA_APP_ARGS}" ]]; then
+    UNCAPPED_APP_ARGS="${UNCAPPED_APP_ARGS} ${EXTRA_APP_ARGS}"
+  fi
+  run_k6_and_drain "uncapped-throughput" "${HEAD_SHA}" "${HEAD_JAR}" \
+    "uncapped-throughput-test.js" "${RESULTS_DIR}/uncapped-throughput.json" "${UNCAPPED_APP_ARGS}" \
+    -e "BASE_URL=http://127.0.0.1:8080" \
+    -e "RECEIVER_BASE=http://127.0.0.1:9999" \
+    -e "DURATION=${UNCAPPED_DURATION}"
 fi
 
 echo "[bench] Selected benchmarks completed! Raw JSON saved in ${RESULTS_DIR}/"

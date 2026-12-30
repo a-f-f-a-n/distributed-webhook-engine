@@ -20,6 +20,7 @@ let overallStatusCounts = { 200: 0, 429: 0, 503: 0 };
 let deliveredEventIds = new Set();
 let overallLatencies = [];
 let routes = new Map();
+let tenants = new Map();
 
 function resetState() {
   totalReceived = 0;
@@ -28,44 +29,57 @@ function resetState() {
   deliveredEventIds = new Set();
   overallLatencies = [];
   routes = new Map();
+  tenants = new Map();
 }
 
-function getRouteStats(pathname) {
-  let stats = routes.get(pathname);
+function getBucketStats(map, key) {
+  let stats = map.get(key);
   if (!stats) {
     stats = createRouteStats();
-    routes.set(pathname, stats);
+    map.set(key, stats);
   }
   return stats;
 }
 
-function recordOutcome(pathname, eventId, statusCode, latencyMs) {
+function recordBucket(stats, eventId, statusCode, latencyMs, countDuplicate) {
+  stats.received++;
+  stats.statusCounts[statusCode] = (stats.statusCounts[statusCode] || 0) + 1;
+  if (statusCode === 200) {
+    if (eventId) {
+      if (countDuplicate) {
+        stats.duplicates++;
+      } else {
+        stats.uniqueDelivered++;
+      }
+    } else {
+      stats.uniqueDelivered++;
+    }
+    if (Number.isFinite(latencyMs) && latencyMs >= 0 && stats.latencies.length < MAX_LATENCY_SAMPLES) {
+      stats.latencies.push(latencyMs);
+    }
+  }
+}
+
+function recordOutcome(pathname, eventId, statusCode, latencyMs, tenant) {
   totalReceived++;
   overallStatusCounts[statusCode] = (overallStatusCounts[statusCode] || 0) + 1;
-  const route = getRouteStats(pathname);
-  route.received++;
-  route.statusCounts[statusCode] = (route.statusCounts[statusCode] || 0) + 1;
-
+  let isDuplicate = false;
   if (statusCode === 200) {
     if (eventId) {
       if (deliveredEventIds.has(eventId)) {
         duplicateDeliveries++;
-        route.duplicates++;
+        isDuplicate = true;
       } else {
         deliveredEventIds.add(eventId);
-        route.uniqueDelivered++;
-      }
-    } else {
-      route.uniqueDelivered++;
-    }
-    if (Number.isFinite(latencyMs) && latencyMs >= 0) {
-      if (overallLatencies.length < MAX_LATENCY_SAMPLES) {
-        overallLatencies.push(latencyMs);
-      }
-      if (route.latencies.length < MAX_LATENCY_SAMPLES) {
-        route.latencies.push(latencyMs);
       }
     }
+    if (Number.isFinite(latencyMs) && latencyMs >= 0 && overallLatencies.length < MAX_LATENCY_SAMPLES) {
+      overallLatencies.push(latencyMs);
+    }
+  }
+  recordBucket(getBucketStats(routes, pathname), eventId, statusCode, latencyMs, isDuplicate);
+  if (tenant) {
+    recordBucket(getBucketStats(tenants, tenant), eventId, statusCode, latencyMs, isDuplicate);
   }
 }
 
@@ -99,13 +113,16 @@ function readBody(req) {
   });
 }
 
-function extractTs(rawBody) {
-  if (!rawBody) return null;
+function extractPayloadMeta(rawBody) {
+  if (!rawBody) return { ts: null, tenant: null };
   try {
     const parsed = JSON.parse(rawBody);
-    return typeof parsed.ts === 'number' ? parsed.ts : null;
+    return {
+      ts: typeof parsed.ts === 'number' ? parsed.ts : null,
+      tenant: typeof parsed.tenant === 'string' && parsed.tenant.length > 0 ? parsed.tenant : null,
+    };
   } catch {
-    return null;
+    return { ts: null, tenant: null };
   }
 }
 
@@ -134,23 +151,27 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' && pathname === '/stats') {
-    const byRoute = {};
-    for (const [k, v] of routes.entries()) {
-      byRoute[k] = {
-        received: v.received,
-        uniqueDelivered: v.uniqueDelivered,
-        duplicates: v.duplicates,
-        statusCounts: v.statusCounts,
-        e2eLatencyMs: summarizeLatencies(v.latencies),
-      };
-    }
+    const serializeBuckets = (map) => {
+      const out = {};
+      for (const [k, v] of map.entries()) {
+        out[k] = {
+          received: v.received,
+          uniqueDelivered: v.uniqueDelivered,
+          duplicates: v.duplicates,
+          statusCounts: v.statusCounts,
+          e2eLatencyMs: summarizeLatencies(v.latencies),
+        };
+      }
+      return out;
+    };
     sendJson(res, 200, {
       totalReceived,
       uniqueEventIds: deliveredEventIds.size,
       duplicateDeliveries,
       statusCounts: overallStatusCounts,
       overallE2eLatencyMs: summarizeLatencies(overallLatencies),
-      byRoute,
+      byRoute: serializeBuckets(routes),
+      byTenant: serializeBuckets(tenants),
     });
     return;
   }
@@ -194,14 +215,14 @@ const server = http.createServer(async (req, res) => {
 
   const rawBody = await readBody(req);
   const receivedAtMs = Date.now();
-  const sentTs = extractTs(rawBody);
+  const { ts: sentTs, tenant } = extractPayloadMeta(rawBody);
   const latencyMs = sentTs !== null ? receivedAtMs - sentTs : NaN;
   const eventId = req.headers['x-webhook-event-id'] ? String(req.headers['x-webhook-event-id']) : '';
 
   if (pathname === '/fast' || pathname === '/webhook') {
     const delayMs = Math.max(0, Number(url.searchParams.get('delayMs') || 0));
     const finish = () => {
-      recordOutcome(pathname, eventId, 200, latencyMs);
+      recordOutcome(pathname, eventId, 200, latencyMs, tenant);
       if (res.writableEnded || res.destroyed) return;
       res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': 2 });
       res.end('ok');
@@ -214,7 +235,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/slow') {
     const delayMs = Math.max(0, Number(url.searchParams.get('delayMs') || 800));
     const timer = setTimeout(() => {
-      recordOutcome(pathname, eventId, 200, latencyMs);
+      recordOutcome(pathname, eventId, 200, latencyMs, tenant);
       if (res.writableEnded || res.destroyed) return;
       res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': 7 });
       res.end('slow-ok');
@@ -243,7 +264,7 @@ const server = http.createServer(async (req, res) => {
     }
     headers['Content-Length'] = Buffer.byteLength(body);
     const finish = () => {
-      recordOutcome(pathname, eventId, status, latencyMs);
+      recordOutcome(pathname, eventId, status, latencyMs, tenant);
       if (res.writableEnded || res.destroyed) return;
       res.writeHead(status, headers);
       res.end(body);
@@ -256,7 +277,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/trickle') {
     const chunks = Math.max(1, Number(url.searchParams.get('chunks') || 10));
     const intervalMs = Math.max(10, Number(url.searchParams.get('intervalMs') || 200));
-    recordOutcome(pathname, eventId, 200, latencyMs);
+    recordOutcome(pathname, eventId, 200, latencyMs, tenant);
     res.writeHead(200, {
       'Content-Type': 'text/plain',
       'Transfer-Encoding': 'chunked',

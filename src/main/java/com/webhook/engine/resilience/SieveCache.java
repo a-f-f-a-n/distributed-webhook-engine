@@ -114,6 +114,13 @@ public final class SieveCache<K, V> {
         return map.size();
     }
 
+    public void forEachValue(java.util.function.Consumer<V> action) {
+        Objects.requireNonNull(action, "action must not be null");
+        for (Node<K, V> node : map.values()) {
+            action.accept(node.value);
+        }
+    }
+
     private void evictOne() {
         int maxSteps = Math.max(2, map.size() * 2 + 2);
         Node<K, V> candidate = hand != null ? hand : tail;

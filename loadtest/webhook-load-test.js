@@ -82,7 +82,7 @@ function sendEvent(endpointId, apiKey, tenantTag, eventType) {
     JSON.stringify({
       endpointId,
       eventType,
-      payload: JSON.stringify({ ts: Date.now(), vu: __VU, iter: __ITER }),
+      payload: JSON.stringify({ ts: Date.now(), tenant: tenantTag, vu: __VU, iter: __ITER }),
     }),
     {
       headers: {

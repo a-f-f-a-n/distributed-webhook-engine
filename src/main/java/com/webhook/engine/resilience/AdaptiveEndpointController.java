@@ -1,5 +1,10 @@
 package com.webhook.engine.resilience;
 
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
@@ -27,14 +32,37 @@ public final class AdaptiveEndpointController {
     private final int minLimit;
     private final int maxLimit;
     private final SieveCache<String, EndpointState> states = new SieveCache<>(MAX_TRACKED_ENDPOINTS);
+    private final Counter slotRejectedCounter;
+    private final Counter vegasIncreaseCounter;
+    private final Counter vegasDecreaseLatencyCounter;
+    private final Counter vegasDecreaseFailureCounter;
 
     public AdaptiveEndpointController(int initialLimit, int minLimit, int maxLimit) {
+        this(initialLimit, minLimit, maxLimit, new SimpleMeterRegistry());
+    }
+
+    public AdaptiveEndpointController(int initialLimit, int minLimit, int maxLimit, MeterRegistry meterRegistry) {
         if (minLimit <= 0 || initialLimit < minLimit || maxLimit < initialLimit) {
             throw new IllegalArgumentException("Expected 0 < minLimit <= initialLimit <= maxLimit");
         }
+        Objects.requireNonNull(meterRegistry, "meterRegistry must not be null");
         this.initialLimit = initialLimit;
         this.minLimit = minLimit;
         this.maxLimit = maxLimit;
+        this.slotRejectedCounter = Counter.builder("webhook.delivery.endpoint_slot.rejected")
+                .register(meterRegistry);
+        this.vegasIncreaseCounter = Counter.builder("webhook.delivery.vegas.increase")
+                .register(meterRegistry);
+        this.vegasDecreaseLatencyCounter = Counter.builder("webhook.delivery.vegas.decrease.latency")
+                .register(meterRegistry);
+        this.vegasDecreaseFailureCounter = Counter.builder("webhook.delivery.vegas.decrease.failure")
+                .register(meterRegistry);
+        Gauge.builder("webhook.delivery.vegas.min_concurrency_limit", this,
+                AdaptiveEndpointController::minObservedConcurrencyLimit)
+                .register(meterRegistry);
+        Gauge.builder("webhook.delivery.vegas.avg_concurrency_limit", this,
+                AdaptiveEndpointController::avgObservedConcurrencyLimit)
+                .register(meterRegistry);
     }
 
     public boolean tryAcquireSlot(String endpointId) {
@@ -42,6 +70,7 @@ public final class AdaptiveEndpointController {
         while (true) {
             int current = state.inFlight.get();
             if (current >= state.concurrencyLimit) {
+                slotRejectedCounter.increment();
                 return false;
             }
             if (state.inFlight.compareAndSet(current, current + 1)) {
@@ -67,6 +96,7 @@ public final class AdaptiveEndpointController {
             if (droppedOrTimeout) {
                 if (limit > minLimit) {
                     state.concurrencyLimit = limit - 1;
+                    vegasDecreaseFailureCounter.increment();
                 }
                 return;
             }
@@ -81,10 +111,12 @@ public final class AdaptiveEndpointController {
             if (queueSize > BETA) {
                 if (limit > minLimit) {
                     state.concurrencyLimit = limit - 1;
+                    vegasDecreaseLatencyCounter.increment();
                 }
             } else if (queueSize < ALPHA && state.inFlight.get() >= Math.max(1, limit / 2)) {
                 if (limit < maxLimit) {
                     state.concurrencyLimit = limit + 1;
+                    vegasIncreaseCounter.increment();
                 }
             }
         } finally {
@@ -125,6 +157,29 @@ public final class AdaptiveEndpointController {
         Objects.requireNonNull(endpointId, "endpointId must not be null");
         EndpointState state = states.get(endpointId);
         return state != null ? state.concurrencyLimit : initialLimit;
+    }
+
+    public double minObservedConcurrencyLimit() {
+        int[] min = {Integer.MAX_VALUE};
+        int[] count = {0};
+        states.forEachValue(state -> {
+            int limit = state.concurrencyLimit;
+            if (limit < min[0]) {
+                min[0] = limit;
+            }
+            count[0]++;
+        });
+        return count[0] == 0 ? initialLimit : min[0];
+    }
+
+    public double avgObservedConcurrencyLimit() {
+        long[] sum = {0L};
+        int[] count = {0};
+        states.forEachValue(state -> {
+            sum[0] += state.concurrencyLimit;
+            count[0]++;
+        });
+        return count[0] == 0 ? initialLimit : (double) sum[0] / count[0];
     }
 
     private EndpointState getState(String endpointId) {

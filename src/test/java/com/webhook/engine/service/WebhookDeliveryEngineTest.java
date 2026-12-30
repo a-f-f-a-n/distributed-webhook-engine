@@ -775,4 +775,43 @@ class WebhookDeliveryEngineTest {
         }
         busyEngine.close();
     }
+
+    @Test
+    void recordsExtendedE2eHistogramBucketsAndDispatchMetrics() {
+        io.micrometer.core.instrument.simple.SimpleMeterRegistry registry =
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        WebhookDeliveryEngine engine = engineBuilder(
+                repository, queue, (url, body, headers) -> new HttpResponse(200, "ok", null))
+                .meterRegistry(registry)
+                .build();
+
+        WebhookEvent slowEvt = new WebhookEvent(
+                "evt-e2e-bucket", "ep-1", "order.paid", "{}", Map.of(), 0,
+                DeliveryStatus.PENDING, clock.instant(), null, null
+        );
+        engine.submit(slowEvt);
+        clock.advance(Duration.ofSeconds(120));
+        assertTrue(engine.deliver(slowEvt).delivered());
+
+        var snapshot = registry.timer("webhook.delivery.e2e.latency").takeSnapshot();
+        assertTrue(java.util.Arrays.stream(snapshot.histogramCounts())
+                .anyMatch(c -> c.bucket(java.util.concurrent.TimeUnit.SECONDS) == 120.0 && c.count() >= 1.0));
+        assertTrue(java.util.Arrays.stream(snapshot.histogramCounts())
+                .anyMatch(c -> c.bucket(java.util.concurrent.TimeUnit.SECONDS) == 600.0));
+
+        engine.pollAndDeliver();
+        assertEquals(1.0, registry.counter("webhook.delivery.polls").count());
+        assertEquals(1.0, registry.counter("webhook.delivery.polled_messages").count());
+
+        WebhookEvent futureEvt = new WebhookEvent(
+                "evt-premature-metric", "ep-1", "order.retry", "{}", Map.of(), 1,
+                DeliveryStatus.RETRY_SCHEDULED, clock.instant(), clock.instant().plusSeconds(5), "HTTP 503"
+        );
+        repository.saveEvent(futureEvt);
+        engine.deliver(futureEvt, "rh-m");
+        assertEquals(1.0, registry.counter("webhook.delivery.deferred.premature_retry").count());
+        assertEquals(1.0, registry.counter("webhook.delivery.visibility_reschedule.calls").count());
+        assertEquals(1.0, registry.counter("webhook.delivery.visibility_reschedule.items").count());
+        engine.close();
+    }
 }
