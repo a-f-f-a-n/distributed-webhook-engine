@@ -339,6 +339,50 @@ class SqsWebhookQueueAdapterTest {
         assertEquals(2, captor.getAllValues().get(1).entries().size());
     }
 
+    @Test
+    void setsMessageGroupIdOnlyOnMainQueueWhenFairQueueEnabled() {
+        WebhookEvent event = sampleEvent();
+        // Disabled by default -> omitted
+        adapter.enqueue(event);
+        ArgumentCaptor<SendMessageRequest> disabledCaptor = ArgumentCaptor.forClass(SendMessageRequest.class);
+        verify(sqsClient).sendMessage(disabledCaptor.capture());
+        org.junit.jupiter.api.Assertions.assertNull(disabledCaptor.getValue().messageGroupId());
+
+        // Enabled -> set to endpointId on main queue, omitted on DLQ (both single and batch)
+        SqsClient fairClient = mock(SqsClient.class);
+        when(fairClient.sendMessage(any(SendMessageRequest.class)))
+                .thenReturn(SendMessageResponse.builder().messageId("m-1").build());
+        when(fairClient.sendMessageBatch(any(software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest.class)))
+                .thenReturn(software.amazon.awssdk.services.sqs.model.SendMessageBatchResponse.builder().build());
+
+        SqsWebhookQueueAdapter fairAdapter = new SqsWebhookQueueAdapter(
+                fairClient,
+                objectMapper,
+                "https://sqs.us-east-1.amazonaws.com/123456789012/webhooks",
+                "https://sqs.us-east-1.amazonaws.com/123456789012/webhooks-dlq",
+                true
+        );
+        fairAdapter.enqueue(event);
+        fairAdapter.enqueueDeadLetter(event);
+
+        ArgumentCaptor<SendMessageRequest> singleCaptor = ArgumentCaptor.forClass(SendMessageRequest.class);
+        verify(fairClient, org.mockito.Mockito.times(2)).sendMessage(singleCaptor.capture());
+        assertEquals("ep-1", singleCaptor.getAllValues().get(0).messageGroupId());
+        org.junit.jupiter.api.Assertions.assertNull(singleCaptor.getAllValues().get(1).messageGroupId());
+
+        fairAdapter.enqueueBatch(List.of(
+                new com.webhook.engine.port.WebhookQueuePort.BatchEnqueueItem(
+                        "main-1", event, "{}", com.webhook.engine.port.OutboxPort.Destination.MAIN, 0),
+                new com.webhook.engine.port.WebhookQueuePort.BatchEnqueueItem(
+                        "dlq-1", event, "{}", com.webhook.engine.port.OutboxPort.Destination.DLQ, 0)
+        ));
+        ArgumentCaptor<software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest> batchCaptor =
+                ArgumentCaptor.forClass(software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest.class);
+        verify(fairClient, org.mockito.Mockito.times(2)).sendMessageBatch(batchCaptor.capture());
+        assertEquals("ep-1", batchCaptor.getAllValues().get(0).entries().getFirst().messageGroupId());
+        org.junit.jupiter.api.Assertions.assertNull(batchCaptor.getAllValues().get(1).entries().getFirst().messageGroupId());
+    }
+
     private WebhookEvent sampleEvent() {
         return new WebhookEvent(
                 "evt-1", "ep-1", "order.created", "{\"id\":1}",

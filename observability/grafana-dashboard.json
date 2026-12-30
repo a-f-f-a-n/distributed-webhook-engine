@@ -167,6 +167,41 @@
           "refId": "C"
         }
       ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 24 },
+      "id": 7,
+      "title": "Dispatch Backpressure & Adaptive Concurrency (Vegas)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "rate(webhook_delivery_endpoint_slot_rejected_total[1m])",
+          "legendFormat": "Slot Rejections / sec",
+          "refId": "A"
+        },
+        {
+          "expr": "webhook_delivery_vegas_min_concurrency_limit",
+          "legendFormat": "Vegas Min Concurrency Limit",
+          "refId": "B"
+        },
+        {
+          "expr": "webhook_delivery_vegas_avg_concurrency_limit",
+          "legendFormat": "Vegas Avg Concurrency Limit",
+          "refId": "C"
+        },
+        {
+          "expr": "webhook_delivery_buffer_size",
+          "legendFormat": "Local Dispatch Buffer Size",
+          "refId": "D"
+        }
+      ]
     }
   ],
   "refresh": "5s",

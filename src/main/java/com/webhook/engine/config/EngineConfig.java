@@ -195,7 +195,8 @@ public class EngineConfig {
     @ConditionalOnProperty(prefix = "webhook.aws", name = "enabled", havingValue = "true")
     public WebhookQueuePort sqsWebhookQueueAdapter(SqsClient sqsClient, ObjectMapper objectMapper, WebhookProperties props) {
         var sqs = props.getAws().getSqs();
-        return new SqsWebhookQueueAdapter(sqsClient, objectMapper, sqs.getQueueUrl(), sqs.getDlqUrl());
+        return new SqsWebhookQueueAdapter(
+                sqsClient, objectMapper, sqs.getQueueUrl(), sqs.getDlqUrl(), sqs.isFairQueueEnabled());
     }
 
     @Bean

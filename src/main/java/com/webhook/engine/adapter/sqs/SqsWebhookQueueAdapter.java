@@ -47,9 +47,19 @@ public class SqsWebhookQueueAdapter implements WebhookQueuePort {
     private final String dlqUrl;
     private final int visibilityTimeoutSeconds;
     private final int maxBatchBytes;
+    private final boolean fairQueueEnabled;
 
     public SqsWebhookQueueAdapter(SqsClient sqsClient, ObjectMapper objectMapper, String queueUrl, String dlqUrl) {
-        this(sqsClient, objectMapper, queueUrl, dlqUrl, DEFAULT_VISIBILITY_TIMEOUT_SECONDS, DEFAULT_MAX_BATCH_BYTES);
+        this(sqsClient, objectMapper, queueUrl, dlqUrl, DEFAULT_VISIBILITY_TIMEOUT_SECONDS, DEFAULT_MAX_BATCH_BYTES, false);
+    }
+
+    public SqsWebhookQueueAdapter(
+            SqsClient sqsClient,
+            ObjectMapper objectMapper,
+            String queueUrl,
+            String dlqUrl,
+            boolean fairQueueEnabled) {
+        this(sqsClient, objectMapper, queueUrl, dlqUrl, DEFAULT_VISIBILITY_TIMEOUT_SECONDS, DEFAULT_MAX_BATCH_BYTES, fairQueueEnabled);
     }
 
     public SqsWebhookQueueAdapter(
@@ -58,7 +68,7 @@ public class SqsWebhookQueueAdapter implements WebhookQueuePort {
             String queueUrl,
             String dlqUrl,
             int visibilityTimeoutSeconds) {
-        this(sqsClient, objectMapper, queueUrl, dlqUrl, visibilityTimeoutSeconds, DEFAULT_MAX_BATCH_BYTES);
+        this(sqsClient, objectMapper, queueUrl, dlqUrl, visibilityTimeoutSeconds, DEFAULT_MAX_BATCH_BYTES, false);
     }
 
     SqsWebhookQueueAdapter(
@@ -68,6 +78,17 @@ public class SqsWebhookQueueAdapter implements WebhookQueuePort {
             String dlqUrl,
             int visibilityTimeoutSeconds,
             int maxBatchBytes) {
+        this(sqsClient, objectMapper, queueUrl, dlqUrl, visibilityTimeoutSeconds, maxBatchBytes, false);
+    }
+
+    SqsWebhookQueueAdapter(
+            SqsClient sqsClient,
+            ObjectMapper objectMapper,
+            String queueUrl,
+            String dlqUrl,
+            int visibilityTimeoutSeconds,
+            int maxBatchBytes,
+            boolean fairQueueEnabled) {
         this.sqsClient = Objects.requireNonNull(sqsClient, "sqsClient must not be null");
         this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper must not be null");
         this.queueUrl = Objects.requireNonNull(queueUrl, "queueUrl must not be null");
@@ -80,6 +101,7 @@ public class SqsWebhookQueueAdapter implements WebhookQueuePort {
         }
         this.visibilityTimeoutSeconds = visibilityTimeoutSeconds;
         this.maxBatchBytes = maxBatchBytes;
+        this.fairQueueEnabled = fairQueueEnabled;
     }
 
     @Override
@@ -136,6 +158,9 @@ public class SqsWebhookQueueAdapter implements WebhookQueuePort {
                         .messageBody(body);
                 if (allowDelay && item.delaySeconds() > 0) {
                     entryBuilder.delaySeconds(Math.min(MAX_SQS_DELAY_SECONDS, item.delaySeconds()));
+                }
+                if (shouldSetMessageGroupId(targetQueueUrl, item.event())) {
+                    entryBuilder.messageGroupId(item.event().endpointId());
                 }
                 prepared.add(new PreparedEntry(item, entryBuilder.build(), utf8Bytes));
             } catch (RuntimeException ex) {
@@ -406,7 +431,18 @@ public class SqsWebhookQueueAdapter implements WebhookQueuePort {
         if (delaySeconds > 0) {
             builder.delaySeconds(delaySeconds);
         }
+        if (shouldSetMessageGroupId(targetQueueUrl, event)) {
+            builder.messageGroupId(event.endpointId());
+        }
         sqsClient.sendMessage(builder.build());
+    }
+
+    private boolean shouldSetMessageGroupId(String targetQueueUrl, WebhookEvent event) {
+        return fairQueueEnabled
+                && queueUrl.equals(targetQueueUrl)
+                && event != null
+                && event.endpointId() != null
+                && !event.endpointId().isBlank();
     }
 
     private String serialize(WebhookEvent event) {

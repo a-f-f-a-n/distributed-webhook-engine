@@ -137,11 +137,14 @@ public class WebhookProperties {
         public static class Sqs {
             private String queueUrl = "";
             private String dlqUrl = "";
+            private boolean fairQueueEnabled = false;
 
             public String getQueueUrl() { return queueUrl; }
             public void setQueueUrl(String queueUrl) { this.queueUrl = queueUrl; }
             public String getDlqUrl() { return dlqUrl; }
             public void setDlqUrl(String dlqUrl) { this.dlqUrl = dlqUrl; }
+            public boolean isFairQueueEnabled() { return fairQueueEnabled; }
+            public void setFairQueueEnabled(boolean fairQueueEnabled) { this.fairQueueEnabled = fairQueueEnabled; }
         }
     }
 

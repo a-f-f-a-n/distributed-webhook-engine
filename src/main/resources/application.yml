@@ -42,6 +42,7 @@ webhook:
     sqs:
       queue-url: ""
       dlq-url: ""
+      fair-queue-enabled: false
   postgres:
     enabled: false
   redis:
