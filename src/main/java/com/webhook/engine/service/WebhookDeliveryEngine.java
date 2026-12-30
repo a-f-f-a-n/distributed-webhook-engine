@@ -403,10 +403,18 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         }
 
         if (current.nextAttemptAt() != null && current.nextAttemptAt().isAfter(now)) {
+            if (receiptHandle != null) {
+                long remainingSeconds = Math.max(1L,
+                        (Duration.between(now, current.nextAttemptAt()).toMillis() + 999L) / 1000L);
+                queue.rescheduleVisibility(receiptHandle, (int) Math.min(900L, remainingSeconds));
+            }
             return DeliveryResult.deferred("Not yet due for retry");
         }
 
         if (!endpointController.tryAcquireSlot(current.endpointId())) {
+            if (receiptHandle != null) {
+                queue.rescheduleVisibility(receiptHandle, 1);
+            }
             log.debug("Endpoint {} reached per-endpoint concurrency limit ({}); deferring event {}",
                     current.endpointId(), endpointController.currentConcurrencyLimit(current.endpointId()), current.eventId());
             return DeliveryResult.deferred("Endpoint concurrency limit reached");

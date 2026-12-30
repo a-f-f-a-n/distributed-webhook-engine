@@ -704,4 +704,75 @@ class WebhookDeliveryEngineTest {
         assertTrue(timer.totalTime(java.util.concurrent.TimeUnit.MILLISECONDS) >= 350.0);
         engine.close();
     }
+
+    @Test
+    void reschedulesVisibilityOnEndpointConcurrencyDeferralAndPrematureRetry() throws Exception {
+        java.util.List<String> rescheduled = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        com.webhook.engine.port.WebhookQueuePort recordingQueue = new com.webhook.engine.port.WebhookQueuePort() {
+            @Override public void enqueue(WebhookEvent event) { queue.enqueue(event); }
+            @Override public void enqueueDelayed(WebhookEvent event, Duration delay) { queue.enqueueDelayed(event, delay); }
+            @Override public void enqueueDeadLetter(WebhookEvent event) { queue.enqueueDeadLetter(event); }
+            @Override public java.util.List<QueueMessage> poll(int maxMessages) { return queue.poll(maxMessages); }
+            @Override public void acknowledge(String receiptHandle) { queue.acknowledge(receiptHandle); }
+            @Override public boolean rescheduleVisibility(String receiptHandle, int delaySeconds) {
+                rescheduled.add(receiptHandle + ":" + delaySeconds);
+                return true;
+            }
+        };
+
+        // Part A: premature retry (nextAttemptAt = now + 7s) reschedules visibility to 7s
+        WebhookEvent futureEvent = new WebhookEvent(
+                "evt-future-vis", "ep-1", "order.retry", "{}", Map.of(), 1,
+                DeliveryStatus.RETRY_SCHEDULED, clock.instant(), clock.instant().plusSeconds(7), "HTTP 503"
+        );
+        repository.saveEvent(futureEvent);
+        WebhookDeliveryEngine prematureEngine = engineBuilder(
+                repository, recordingQueue, (url, body, headers) -> new HttpResponse(200, "ok", null))
+                .build();
+        var prematureRes = prematureEngine.deliver(futureEvent, "rh-future");
+        org.junit.jupiter.api.Assertions.assertFalse(prematureRes.shouldAcknowledge());
+        assertEquals(java.util.List.of("rh-future:7"), rescheduled);
+        prematureEngine.close();
+
+        // Part B: 8 in-flight deliveries fill AdaptiveEndpointController initial slots -> 9th reschedules to 1s
+        rescheduled.clear();
+        java.util.concurrent.CountDownLatch allStarted = new java.util.concurrent.CountDownLatch(8);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        WebhookDeliveryEngine busyEngine = engineBuilder(
+                repository, recordingQueue, (url, body, headers) -> {
+                    allStarted.countDown();
+                    try {
+                        release.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return new HttpResponse(200, "ok", null);
+                })
+                .rateLimiter((key, cap, rate) -> true)
+                .build();
+
+        try (var exec = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int i = 0; i < 8; i++) {
+                WebhookEvent evt = new WebhookEvent(
+                        "evt-slot-" + i, "ep-1", "order.paid", "{}", Map.of(), 0,
+                        DeliveryStatus.PENDING, clock.instant(), null, null
+                );
+                repository.saveEvent(evt);
+                exec.submit(() -> busyEngine.deliver(evt, "rh-slot"));
+            }
+            assertTrue(allStarted.await(5, java.util.concurrent.TimeUnit.SECONDS));
+
+            WebhookEvent overflow = new WebhookEvent(
+                    "evt-slot-overflow", "ep-1", "order.paid", "{}", Map.of(), 0,
+                    DeliveryStatus.PENDING, clock.instant(), null, null
+            );
+            repository.saveEvent(overflow);
+            var deferredRes = busyEngine.deliver(overflow, "rh-overflow");
+            org.junit.jupiter.api.Assertions.assertFalse(deferredRes.shouldAcknowledge());
+            assertEquals(java.util.List.of("rh-overflow:1"), rescheduled);
+
+            release.countDown();
+        }
+        busyEngine.close();
+    }
 }
