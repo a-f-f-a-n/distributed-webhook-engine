@@ -46,8 +46,11 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info,metrics,prometheus
+        include: health,metrics,prometheus
   endpoint:
     health:
       probes:
         enabled: true
+  health:
+    redis:
+      enabled: false

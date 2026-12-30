@@ -2,108 +2,94 @@
 
 [![CI](https://github.com/a-f-f-a-n/distributed-webhook-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/a-f-f-a-n/distributed-webhook-engine/actions/workflows/ci.yml)
 
-A fault-tolerant, multi-tenant **Java 21 / Spring Boot 3.4** webhook delivery engine built for reliable **at-least-once** delivery. It pairs a PostgreSQL transactional outbox with SQS visibility-timeout recovery, delivery lease fencing, Redis-backed distributed rate limiting, SSRF protection, and Prometheus/Grafana observability.
+A fault-tolerant, multi-tenant **Java 21 / Spring Boot** service for reliable **at-least-once** webhook delivery.
 
-**Deep dives:** [Architecture & ADRs](./ARCHITECTURE.md) · [Measured Benchmarks](./BENCHMARKS.md)
+Instead of firing HTTP requests directly from an API handler (and losing events when a receiver is down or a worker crashes), every accepted webhook is saved transactionally in PostgreSQL, published to SQS via a background outbox, and delivered asynchronously on Java 21 virtual threads with rate limiting, circuit breaking, HMAC signing, and SSRF protection.
+
+**Deep dives:** [Architecture & Design Decisions](./ARCHITECTURE.md) · [Benchmarks](./BENCHMARKS.md)
 
 ---
 
-## How It Works
+## How a Webhook Moves Through the System
 
 ```text
-Client ──► ApiKeyAuthFilter (X-Api-Key + Redis/local tenant rate limit)
-             │
-             ▼
-       WebhookController ──► PostgreSQL Tx (Idempotency + Event + Outbox)
-                                    │
-                                    ▼
-                             OutboxPublisher (FOR UPDATE SKIP LOCKED + lease_token)
-                                    │
-                                    ▼
-                               AWS SQS Queue (30s VisibilityTimeout, deferred ack)
-                                    │
-                                    ▼
-       WebhookDeliveryEngine (Virtual Threads + Per-Endpoint Concurrency Cap)
-         ├── Circuit Breaker (sliding window) + Redis/Local Token Bucket
-         ├── AES-256-GCM Secret Decrypt + HMAC-SHA256 Signing
-         └── Apache HttpClient 5 (connect-time DNS pinning, wall-clock deadline, no redirects)
+  1. Client POSTs webhook
+         │
+         ▼
+  ApiKeyAuthFilter        ──► Validates X-Api-Key, derives tenantId, enforces per-tenant API rate limit
+         │
+         ▼
+  WebhookController       ──► Saves Idempotency Key + Event + Outbox row in one PostgreSQL transaction
+         │
+         ▼
+  OutboxPublisher         ──► Claims pending rows (FOR UPDATE SKIP LOCKED + lease_token) → sends to SQS
+         │
+         ▼
+  AWS SQS                 ──► Buffers work with a 30s visibility timeout (deleted only after DB commit)
+         │
+         ▼
+  WebhookDeliveryEngine   ──► Delivers on Virtual Threads (max 32 global / 8 per endpoint)
+                                ├── Checks Circuit Breaker & Redis/local Token Bucket rate limit
+                                ├── Decrypts signing secret (AES-256-GCM) & signs payload (HMAC-SHA256)
+                                └── Sends HTTP POST with connect-time SSRF pinning & wall-clock timeout
 ```
+
+### Why this matters
+- **No lost events on crashes or SQS outages:** Events commit to PostgreSQL first (`202 Accepted`). If SQS is unreachable, the outbox retries with capped backoff.
+- **No duplicate side effects on retries:** An `Idempotency-Key` with SHA-256 request fingerprinting returns `202` for identical retries and `409 Conflict` if the payload changed.
+- **No stuck workers or stale overwrites:** Every delivery claim uses optimistic `version` fencing, and slow receivers are cut off by a hard wall-clock deadline.
 
 ---
 
 ## Key Features
 
-### Delivery Guarantees
-- **Transactional Outbox**: Persists idempotency keys, events, delivery attempts, and outbox rows atomically in PostgreSQL (`Flyway V1–V5`), published via `FOR UPDATE SKIP LOCKED` with `lease_token` fencing and scheduled retention pruning.
-- **Poison Row Isolation & Outage Resilience**: Malformed outbox rows are isolated and dead-lettered individually without rolling back healthy rows in the same batch; transient SQS outages retry with capped backoff.
-- **Deferred Queue Ack & Lease Fencing**: Messages are deleted from SQS only after a durable outcome is persisted; monotonic `version` fencing prevents expired workers from overwriting newer state or recording duplicate attempts.
-- **Safe Retries & DLQ Replay**: Retries `5xx`, `408`, `429`, and network errors with full-jitter exponential backoff; sends permanent `4xx` and poison crypto errors straight to the DLQ and tracks `replayGeneration` across replays.
-- **Tenant-Scoped Idempotency**: SHA-256 request fingerprinting returns `202` on identical replays and `409 Conflict` on mismatched payloads.
+### Reliability
+- **Transactional Outbox (`Flyway V1–V5`):** Idempotency keys, events, delivery attempts, and outbox rows commit atomically. Poison outbox rows are isolated and dead-lettered individually without blocking healthy rows in the same batch.
+- **Deferred Queue Ack & Lease Fencing:** SQS messages are deleted only after a durable outcome is written to PostgreSQL. Expired workers lose by `version` mismatch instead of overwriting newer state.
+- **Smart Retries & DLQ Replay:** Retries `5xx`, `408`, `429`, and network errors using full-jitter exponential backoff. Permanent `4xx` responses and unrecoverable crypto errors go straight to the Dead Letter Queue (DLQ) and can be replayed by tenant or endpoint.
 
-### Resilience & Concurrency
-- **Non-Blocking Virtual Threads**: Bounded concurrency (`Semaphore(32)` global, `8` max in-flight per endpoint) on Java 21 virtual threads with graceful shutdown and a multi-threaded scheduling pool.
-- **Distributed Rate Limiting & Isolation**: Redis Lua-backed [`RedisTokenBucketRateLimiter`](src/main/java/com/webhook/engine/resilience/RedisTokenBucketRateLimiter.java) enforces global per-endpoint and per-tenant limits across instances (with local fallback), paired with per-JVM sliding-window circuit breakers (`CLOSED → OPEN → HALF_OPEN`).
+### Scale & Isolation
+- **Java 21 Virtual Threads:** Bounded concurrency (`32` global in-flight deliveries, `8` max per endpoint) keeps one slow receiver from starving other tenants.
+- **Distributed Rate Limiting:** When Redis is enabled, a Lua-backed token bucket enforces global per-endpoint and per-tenant limits across all engine instances (falling back to an in-memory bucket when Redis is disabled).
+- **Circuit Breakers:** Per-JVM sliding-window circuit breakers (`CLOSED → OPEN → HALF_OPEN`) pause traffic to failing endpoints.
 
 ### Security
-- **Auth & Tenant Isolation**: Constant-time `X-Api-Key` verification, server-derived `tenantId`, strict ownership checks across every endpoint, and isolated Actuator endpoints on port `8081`.
-- **Secrets at Rest**: Signing secrets are encrypted with **AES-256-GCM** and redacted from API responses; the `prod` profile fails fast if default secrets, default API keys, or `allow-private-targets` are enabled.
-- **SSRF Protection**: Blocks loopback, private, link-local, cloud metadata (`169.254.169.254`), reserved IPv4, and IPv6 transition ranges (IPv4-mapped, NAT64, 6to4, Teredo), enforced at connect time via Apache HttpClient 5 `DnsResolver` with redirects disabled, a wall-clock abort deadline, and a 16 KB non-2xx response abort cap.
-
----
-
-## Measured Performance & Observability
-
-### Single-Instance `k6` Isolation Benchmark
-Tested on a 2 vCPU / 7.8 GiB RAM Linux host against PostgreSQL 16 + LocalStack 3.8 SQS (`30s` steady tenant at `25 req/s` alongside a noisy neighbor bursting to `150 req/s`):
-
-| Metric | Result |
-| :--- | :--- |
-| Total requests / Accepted dispatches | **3,840** (`127.1 req/s`) / **3,369** (`202 Accepted`) |
-| Steady tenant error rate under burst | **0.00%** (`0 / 751`) — isolated from noisy neighbor |
-| Ingress latency (`p95` / `p99`) | **81.99 ms** / **207.59 ms** |
-| Server errors (`5xx`) / Failed outbox rows | **0** / **0** (full outbox drain in `38s`) |
-
-### Horizontal Scaling (2 Instances + Shared Redis)
-Two engine instances (`:8080` and `:8082`) sharing PostgreSQL 16, LocalStack SQS, and Redis 7 on the same 2-vCPU host:
-- **1,500 concurrent dispatches** round-robined across both instances: **1,500 / 1,500 unique deliveries**, **0 duplicates**, **79.2 req/s** ingest (`p50 = 267.1 ms`, `p95 = 456.9 ms`).
-- **Global Redis rate limit (`10 req/s`, `10` burst)** across both instances: **19** deliveries in the first `1.1s` (matching a single global bucket rather than `2x` per-JVM bursts).
-
-![Grafana Dashboard](docs/images/grafana-dashboard.png)
-
-See [`BENCHMARKS.md`](./BENCHMARKS.md) for the full methodology, hardware specs, and Prometheus metrics.
+- **Tenant Isolation:** Constant-time `X-Api-Key` checks, server-derived `tenantId`, and strict ownership validation on every endpoint.
+- **Secrets at Rest:** Webhook signing secrets are encrypted with **AES-256-GCM** and never returned by the API.
+- **SSRF Protection:** Blocks loopback, private, link-local, cloud metadata (`169.254.169.254`), and IPv6 transition ranges at DNS resolution time, with HTTP redirects disabled.
+- **Production Guardrails:** The `prod` profile refuses to start if default API keys, default encryption secrets, or `allow-private-targets` are still enabled.
 
 ---
 
 ## Quickstart
 
-### 1. Run Tests, Static Analysis & Coverage Gate
-Runs unit tests, PostgreSQL / LocalStack SQS / Redis Testcontainers integration tests, SpotBugs, and the 70% JaCoCo line-coverage gate:
-```bash
-mvn verify
-```
+**Prerequisites:** Java 21, Maven, and Docker.
 
-### 2. Start Local Stack (PostgreSQL + LocalStack SQS + Redis + Prometheus + Grafana)
+### 1. Start Infrastructure & Run the Engine
 ```bash
 docker compose up -d
 mvn spring-boot:run -Dspring-boot.run.profiles=docker
 ```
 
-| Service | URL | Notes |
-| :--- | :--- | :--- |
-| API & Swagger UI | `http://localhost:8080/swagger-ui.html` | Public API port |
-| Health & Prometheus Metrics | `http://localhost:8081/actuator/prometheus` | Isolated management port |
-| Prometheus | `http://localhost:9090` | Scrapes `:8081/actuator/prometheus` |
-| Grafana | `http://localhost:3000` | `admin` / `admin` · auto-provisioned **Distributed Webhook Engine** dashboard |
+This starts PostgreSQL 16, LocalStack (SQS), Redis 7, Prometheus, and Grafana, then boots the engine:
 
-### 3. Run the End-to-End Demo
+| What | URL | Notes |
+| :--- | :--- | :--- |
+| **API & Swagger UI** | `http://localhost:8080/swagger-ui.html` | Public API port |
+| **Health & Metrics** | `http://localhost:8081/actuator/prometheus` | Isolated management port |
+| **Prometheus** | `http://localhost:9090` | Scrapes `:8081/actuator/prometheus` |
+| **Grafana** | `http://localhost:3000` | Login: `admin` / `admin` (pre-loaded dashboard) |
+
+### 2. Send Your First Webhook
+Run the included end-to-end demo script:
 ```bash
 chmod +x scripts/demo.sh
 ./scripts/demo.sh
 ```
 
-Or send a single signed webhook manually:
+Or register an endpoint and dispatch an event manually:
 ```bash
-# 1. Register an endpoint
+# 1. Register a webhook endpoint
 EP_ID=$(curl -sf -X POST http://localhost:8080/api/v1/endpoints \
   -H "Content-Type: application/json" \
   -H "X-Api-Key: dev-api-key" \
@@ -118,38 +104,64 @@ curl -sf -X POST http://localhost:8080/api/v1/webhooks/dispatch \
   -d "{\"endpointId\":\"$EP_ID\",\"eventType\":\"order.paid\",\"payload\":\"{\\\"amount\\\":4200}\"}" | jq .
 ```
 
+### 3. Run Tests & Quality Gates
+Runs unit tests, Testcontainers integration tests (PostgreSQL, LocalStack SQS, Redis), SpotBugs static analysis, and the 70% JaCoCo coverage gate:
+```bash
+mvn verify
+```
+
 ---
 
 ## API Reference
 
-All `/api/v1/*` endpoints require the `X-Api-Key` header.  
-Default dev keys: `dev-api-key` (`tenant-default`) and `tenant-b-key` (`tenant-b`).
+All `/api/v1/*` routes require an `X-Api-Key` header.  
+Local dev keys: `dev-api-key` (`tenant-default`) and `tenant-b-key` (`tenant-b`).
 
-### Endpoints
-| Method | Path | Description |
+| Area | Method & Path | Purpose |
 | :--- | :--- | :--- |
-| `POST` | `/api/v1/endpoints` | Register an endpoint (SSRF-validated, secret encrypted & redacted) |
-| `GET` | `/api/v1/endpoints/{id}` | Fetch endpoint metadata (owner tenant only) |
-| `PATCH` | `/api/v1/endpoints/{id}?enabled=false` | Enable or disable an endpoint (invalidates cache) |
+| **Endpoints** | `POST /api/v1/endpoints` | Register an endpoint (SSRF-validated, secret encrypted) |
+| | `GET /api/v1/endpoints/{id}` | Fetch endpoint metadata |
+| | `PATCH /api/v1/endpoints/{id}?enabled=false` | Enable or disable an endpoint |
+| **Webhooks** | `POST /api/v1/webhooks/dispatch` | Queue an event (supports `Idempotency-Key`, max 200 KiB) |
+| | `GET /api/v1/webhooks/{eventId}` | Inspect event status (`PENDING`, `RETRY_SCHEDULED`, `DELIVERED`, `DEAD_LETTER`) |
+| | `GET /api/v1/webhooks/{eventId}/attempts` | View delivery attempt history across replays |
+| **Recovery** | `POST /api/v1/dlq/replay` | Replay `DEAD_LETTER` events (`?endpointId=` optional) |
+| | `GET /api/v1/outbox/stats` | Check `pending`, `failed`, and `sent` outbox counts |
+| | `POST /api/v1/outbox/replay` | Reset `FAILED` outbox rows to `PENDING` |
+| **Ops (`:8081`)** | `GET /actuator/health` | Liveness and readiness probes |
+| | `GET /actuator/prometheus` | Prometheus metrics scrape endpoint |
 
-### Webhooks & Delivery History
-| Method | Path | Description |
-| :--- | :--- | :--- |
-| `POST` | `/api/v1/webhooks/dispatch` | Queue a webhook event (supports `Idempotency-Key`, max 200 KiB UTF-8) |
-| `GET` | `/api/v1/webhooks/{eventId}` | Inspect event status (`PENDING`, `RETRY_SCHEDULED`, `DELIVERED`, `DEAD_LETTER`) |
-| `GET` | `/api/v1/webhooks/{eventId}/attempts` | List delivery attempts across replay generations |
+---
 
-### Recovery & Observability
-| Method | Path | Description |
-| :--- | :--- | :--- |
-| `POST` | `/api/v1/dlq/replay` | Replay `DEAD_LETTER` events for the authenticated tenant (`?endpointId=` optional) |
-| `GET` | `/api/v1/outbox/stats` | View `pending`, `failed`, and `sent` outbox counts for the authenticated tenant |
-| `POST` | `/api/v1/outbox/replay` | Reset `FAILED` outbox entries to `PENDING` for the authenticated tenant |
-| `GET` | `:8081/actuator/health` | Liveness and readiness probes (isolated management port) |
-| `GET` | `:8081/actuator/prometheus` | Prometheus scrape endpoint (counters, histograms, in-flight & outbox gauges) |
+## Benchmarks & Observability
+
+Measured on a 2 vCPU / 7.8 GiB RAM Linux host against PostgreSQL 16, LocalStack 3.8 SQS, and Redis 7:
+
+- **Noisy-Neighbor Isolation (`k6`, 30s):** A steady tenant (`25 req/s`) ran alongside a bursting tenant (`150 req/s`). Out of **3,840** total requests (**3,369** accepted), the steady tenant saw **0.00% errors** (`0 / 751`), `p95 = 81.99 ms` ingress latency, and `0` failed outbox rows.
+- **2-Instance Horizontal Scaling:** Two engine instances (`:8080` and `:8082`) sharing PostgreSQL, SQS, and Redis processed **1,500 / 1,500 unique deliveries** with **0 duplicates** (`79.2 req/s` ingest). With a global Redis rate limit of `10 req/s` (`10` burst), both instances combined delivered **19** requests in `1.1s` (proving shared global throttling).
+
+![Grafana Dashboard](docs/images/grafana-dashboard.png)
+
+Full methodology and metrics are in [`BENCHMARKS.md`](./BENCHMARKS.md).
+
+---
+
+## Codebase Map
+
+```text
+src/main/java/com/webhook/engine/
+├── api/          REST controllers, DTOs, and exception handling
+├── config/       Spring wiring, properties, and prod startup checks
+├── domain/       Immutable WebhookEndpoint, WebhookEvent, and DeliveryAttempt models
+├── port/         Hexagonal port interfaces (repository, outbox, queue, HTTP, idempotency)
+├── adapter/      PostgreSQL, SQS, Apache HttpClient 5, and in-memory implementations
+├── resilience/   Redis/local token buckets, circuit breaker, backoff jitter, DRR scheduler
+├── security/     API key filter, AES-256-GCM secret encryption, HMAC signer, SSRF validator
+└── service/      WebhookDeliveryEngine and OutboxPublisher
+```
 
 ---
 
 ## Known Limitations
 
-- **Process-Local Circuit Breaker & DRR State**: `RateLimiter` is shared globally across instances via Redis when `webhook.redis.enabled=true`, whereas `CircuitBreaker` and `DeficitRoundRobinScheduler` store state in-memory per JVM instance.
+- **Per-JVM Circuit Breaker & DRR Scheduler:** While `RateLimiter` is shared globally via Redis (`webhook.redis.enabled=true`), `CircuitBreaker` and `DeficitRoundRobinScheduler` hold state in local JVM memory per worker instance.

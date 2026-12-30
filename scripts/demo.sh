@@ -17,11 +17,12 @@ EP_JSON=$(curl -sf -X POST "$BASE_URL/api/v1/endpoints" \
 echo "$EP_JSON" | jq .
 EP_ID=$(echo "$EP_JSON" | jq -r '.id')
 
-echo "3. Dispatching signed webhook with Idempotency-Key..."
+IDEM_KEY="${IDEM_KEY:-demo-key-$(date +%s)-$$}"
+echo "3. Dispatching signed webhook with Idempotency-Key ($IDEM_KEY)..."
 EV_JSON=$(curl -sf -X POST "$BASE_URL/api/v1/webhooks/dispatch" \
   -H "Content-Type: application/json" \
   -H "X-Api-Key: $API_KEY" \
-  -H "Idempotency-Key: demo-key-001" \
+  -H "Idempotency-Key: $IDEM_KEY" \
   -d "{\"endpointId\":\"$EP_ID\",\"eventType\":\"invoice.paid\",\"payload\":\"{\\\"amount\\\":4200}\"}")
 echo "$EV_JSON" | jq .
 EV_ID=$(echo "$EV_JSON" | jq -r '.eventId')

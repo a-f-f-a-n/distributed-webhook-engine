@@ -18,20 +18,21 @@ import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 
 public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, OutboxPort, IdempotencyStorePort {
+
+    private static final String EVENT_COLUMNS =
+            "event_id, endpoint_id, event_type, payload, headers_json, attempt_count, replay_generation, version, status, created_at, generation_started_at, next_attempt_at, last_error";
 
     private final JdbcTemplate jdbc;
     private final ObjectMapper objectMapper;
     private final Clock clock;
-
-    public PostgresWebhookRepositoryAdapter(JdbcTemplate jdbc, ObjectMapper objectMapper) {
-        this(jdbc, objectMapper, Clock.systemUTC());
-    }
 
     public PostgresWebhookRepositoryAdapter(JdbcTemplate jdbc, ObjectMapper objectMapper, Clock clock) {
         this.jdbc = Objects.requireNonNull(jdbc, "jdbc must not be null");
@@ -93,7 +94,7 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
                 event.endpointId(),
                 event.eventType(),
                 event.payload(),
-                serializeHeaders(event.headers()),
+                toJson(event.headers(), "headers"),
                 event.attemptCount(),
                 event.replayGeneration(),
                 event.version(),
@@ -116,7 +117,8 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
             IdempotencyStorePort idempotencyStore,
             OutboxPort outbox) {
         if (idempotencyKey != null && !idempotencyKey.isBlank()) {
-            AcquireResult res = tryAcquire(tenantId, idempotencyKey, requestFingerprint, event.eventId(), idempotencyTtl);
+            IdempotencyStorePort store = (idempotencyStore != null && idempotencyStore != this) ? idempotencyStore : this;
+            AcquireResult res = store.tryAcquire(tenantId, idempotencyKey, requestFingerprint, event.eventId(), idempotencyTtl);
             if (res.outcome() != Outcome.ACQUIRED) {
                 return res;
             }
@@ -239,20 +241,11 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
     @Override
     public Optional<WebhookEvent> findEventById(String eventId) {
         List<WebhookEvent> results = jdbc.query(
-                "SELECT event_id, endpoint_id, event_type, payload, headers_json, attempt_count, replay_generation, version, status, created_at, generation_started_at, next_attempt_at, last_error FROM webhook_events WHERE event_id = ?",
+                "SELECT " + EVENT_COLUMNS + " FROM webhook_events WHERE event_id = ?",
                 eventMapper(),
                 eventId
         );
         return results.stream().findFirst();
-    }
-
-    @Override
-    public List<WebhookEvent> findEventsByStatus(DeliveryStatus status) {
-        return jdbc.query(
-                "SELECT event_id, endpoint_id, event_type, payload, headers_json, attempt_count, replay_generation, version, status, created_at, generation_started_at, next_attempt_at, last_error FROM webhook_events WHERE status = ?",
-                eventMapper(),
-                status.name()
-        );
     }
 
     @Override
@@ -265,7 +258,7 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
                 JOIN webhook_endpoints ep ON e.endpoint_id = ep.id
                 WHERE e.status = 'DEAD_LETTER'
                 """);
-        List<Object> params = new java.util.ArrayList<>();
+        List<Object> params = new ArrayList<>();
         if (tenantId != null && !tenantId.isBlank()) {
             sql.append(" AND ep.tenant_id = ?");
             params.add(tenantId);
@@ -363,7 +356,7 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
                 event.eventId(),
                 destination.name(),
                 delaySeconds,
-                serializeEvent(event),
+                toJson(event, "WebhookEvent"),
                 Timestamp.from(now),
                 Timestamp.from(now)
         );
@@ -375,7 +368,7 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
         Instant now = clock.instant();
         Timestamp nowTs = Timestamp.from(now);
         Timestamp leaseTs = Timestamp.from(now.plus(leaseDuration));
-        String leaseToken = java.util.UUID.randomUUID().toString();
+        String leaseToken = UUID.randomUUID().toString();
 
         return jdbc.query("""
                 WITH claimed AS (
@@ -409,26 +402,12 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
     }
 
     @Override
-    public void markSent(long outboxId) {
-        jdbc.update("UPDATE webhook_outbox SET status = 'SENT', locked_until = NULL, lease_token = NULL WHERE id = ?", outboxId);
-    }
-
-    @Override
     public boolean markSent(long outboxId, String leaseToken) {
         int updated = jdbc.update(
                 "UPDATE webhook_outbox SET status = 'SENT', locked_until = NULL, lease_token = NULL WHERE id = ? AND lease_token = ?",
                 outboxId, leaseToken
         );
         return updated > 0;
-    }
-
-    @Override
-    public void markFailed(long outboxId, Instant nextAvailableAt) {
-        jdbc.update(
-                "UPDATE webhook_outbox SET attempts = attempts + 1, available_at = ?, locked_until = NULL, lease_token = NULL WHERE id = ?",
-                Timestamp.from(nextAvailableAt),
-                outboxId
-        );
     }
 
     @Override
@@ -443,11 +422,6 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
     }
 
     @Override
-    public void markDead(long outboxId) {
-        jdbc.update("UPDATE webhook_outbox SET status = 'FAILED', locked_until = NULL, lease_token = NULL WHERE id = ?", outboxId);
-    }
-
-    @Override
     public boolean markDead(long outboxId, String leaseToken) {
         int updated = jdbc.update(
                 "UPDATE webhook_outbox SET status = 'FAILED', locked_until = NULL, lease_token = NULL WHERE id = ? AND lease_token = ?",
@@ -457,19 +431,11 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
     }
 
     @Override
-    public int replayFailedOutbox() {
-        return jdbc.update(
-                "UPDATE webhook_outbox SET status = 'PENDING', attempts = 0, available_at = ?, locked_until = NULL WHERE status = 'FAILED'",
-                Timestamp.from(clock.instant())
-        );
-    }
-
-    @Override
     public int replayFailedOutbox(String tenantId) {
         return jdbc.update(
                 """
                 UPDATE webhook_outbox o
-                SET status = 'PENDING', attempts = 0, available_at = ?, locked_until = NULL
+                SET status = 'PENDING', attempts = 0, available_at = ?, locked_until = NULL, lease_token = NULL
                 FROM webhook_events e
                 JOIN webhook_endpoints ep ON e.endpoint_id = ep.id
                 WHERE o.event_id = e.event_id
@@ -561,27 +527,11 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
         };
     }
 
-    private String serializeEvent(WebhookEvent event) {
+    private String toJson(Object value, String label) {
         try {
-            return objectMapper.writeValueAsString(event);
+            return objectMapper.writeValueAsString(value);
         } catch (JsonProcessingException e) {
-            throw new IllegalStateException("Failed to serialize WebhookEvent", e);
-        }
-    }
-
-    private WebhookEvent deserializeEvent(String json) {
-        try {
-            return objectMapper.readValue(json, WebhookEvent.class);
-        } catch (JsonProcessingException e) {
-            throw new IllegalStateException("Failed to deserialize WebhookEvent", e);
-        }
-    }
-
-    private String serializeHeaders(Map<String, String> headers) {
-        try {
-            return objectMapper.writeValueAsString(headers);
-        } catch (JsonProcessingException e) {
-            throw new IllegalStateException("Failed to serialize headers", e);
+            throw new IllegalStateException("Failed to serialize " + label, e);
         }
     }
 

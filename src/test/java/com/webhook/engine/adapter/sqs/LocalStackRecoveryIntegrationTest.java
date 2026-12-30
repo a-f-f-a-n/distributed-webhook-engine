@@ -57,9 +57,16 @@ class LocalStackRecoveryIntegrationTest {
         objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
     }
 
+    @org.junit.jupiter.api.AfterAll
+    static void closeAws() {
+        if (sqsClient != null) {
+            sqsClient.close();
+        }
+    }
+
     @Test
     void recoversUnacknowledgedMessageAfterSqsVisibilityTimeoutAndRoutesPoisonToDlq() throws Exception {
-        SqsWebhookQueueAdapter queue = new SqsWebhookQueueAdapter(sqsClient, objectMapper, mainQueueUrl, dlqUrl, 2);
+        SqsWebhookQueueAdapter queue = new SqsWebhookQueueAdapter(sqsClient, objectMapper, mainQueueUrl, dlqUrl, 1);
         WebhookEvent event = new WebhookEvent(
                 "ls-evt-1", "ep-1", "order.created", "{\"id\":1}", Map.of(), 0,
                 DeliveryStatus.PENDING, Instant.parse("2026-12-03T12:00:00Z"), null, null
@@ -71,8 +78,8 @@ class LocalStackRecoveryIntegrationTest {
         assertEquals(1, firstPoll.size());
         assertEquals("ls-evt-1", firstPoll.getFirst().event().eventId());
 
-        // Wait for 2s visibility timeout to expire -> Worker 2 recovers it
-        Thread.sleep(2500);
+        // Wait for 1s visibility timeout to expire -> Worker 2 recovers it
+        Thread.sleep(1100);
         var secondPoll = queue.poll(10);
         assertEquals(1, secondPoll.size());
         assertEquals("ls-evt-1", secondPoll.getFirst().event().eventId());

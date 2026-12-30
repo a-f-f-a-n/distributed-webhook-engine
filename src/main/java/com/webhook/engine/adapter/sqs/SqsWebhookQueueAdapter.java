@@ -139,11 +139,15 @@ public class SqsWebhookQueueAdapter implements WebhookQueuePort {
                         .build());
             }
         }
-        if (!entries.isEmpty()) {
-            sqsClient.deleteMessageBatch(DeleteMessageBatchRequest.builder()
+        for (int start = 0; start < entries.size(); start += 10) {
+            List<DeleteMessageBatchRequestEntry> chunk = entries.subList(start, Math.min(start + 10, entries.size()));
+            var response = sqsClient.deleteMessageBatch(DeleteMessageBatchRequest.builder()
                     .queueUrl(queueUrl)
-                    .entries(entries)
+                    .entries(chunk)
                     .build());
+            if (response != null && response.hasFailed() && !response.failed().isEmpty()) {
+                log.warn("Failed to delete {} SQS messages in batch: {}", response.failed().size(), response.failed());
+            }
         }
     }
 

@@ -42,7 +42,5 @@ public interface IdempotencyStorePort {
             Duration ttl
     );
 
-    default int purgeExpired() {
-        return 0;
-    }
+    int purgeExpired();
 }

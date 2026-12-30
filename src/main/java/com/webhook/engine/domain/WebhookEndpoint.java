@@ -24,9 +24,7 @@ public record WebhookEndpoint(
         if (burstCapacity <= 0) {
             throw new IllegalArgumentException("burstCapacity must be > 0");
         }
-        if (createdAt == null) {
-            createdAt = Instant.now();
-        }
+        Objects.requireNonNull(createdAt, "createdAt must not be null");
     }
 
     @Override

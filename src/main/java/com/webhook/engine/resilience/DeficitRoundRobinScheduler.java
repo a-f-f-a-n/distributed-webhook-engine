@@ -4,11 +4,9 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 
 /**
  * Thread-safe Deficit Round Robin (DRR) scheduler for fair multi-tenant dispatch,
@@ -21,7 +19,6 @@ public class DeficitRoundRobinScheduler<T> {
     private final Map<String, Deque<T>> queues = new HashMap<>();
     private final Map<String, Integer> deficits = new HashMap<>();
     private final Deque<String> activeTenants = new ArrayDeque<>();
-    private final Set<String> activeSet = new HashSet<>();
 
     public DeficitRoundRobinScheduler() {
         this(1);
@@ -45,11 +42,14 @@ public class DeficitRoundRobinScheduler<T> {
     public synchronized void enqueue(String tenantId, T item) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(item, "item must not be null");
-        queues.computeIfAbsent(tenantId, k -> new ArrayDeque<>()).addLast(item);
-        if (activeSet.add(tenantId)) {
+        Deque<T> existing = queues.get(tenantId);
+        if (existing == null) {
+            existing = new ArrayDeque<>();
+            queues.put(tenantId, existing);
             activeTenants.addLast(tenantId);
             deficits.putIfAbsent(tenantId, 0);
         }
+        existing.addLast(item);
     }
 
     public synchronized List<T> pollBatch(int maxItems) {
@@ -60,15 +60,9 @@ public class DeficitRoundRobinScheduler<T> {
         while (batch.size() < maxItems && !activeTenants.isEmpty()) {
             String tenantId = activeTenants.pollFirst();
             Deque<T> tenantQueue = queues.get(tenantId);
-            if (tenantQueue == null || tenantQueue.isEmpty()) {
-                queues.remove(tenantId);
-                deficits.remove(tenantId);
-                activeSet.remove(tenantId);
-                continue;
-            }
 
             int quantum = tenantQuanta.getOrDefault(tenantId, defaultQuantum);
-            int deficit = deficits.getOrDefault(tenantId, 0) + quantum;
+            int deficit = Math.min(deficits.getOrDefault(tenantId, 0), quantum) + quantum;
 
             while (!tenantQueue.isEmpty() && deficit > 0 && batch.size() < maxItems) {
                 batch.add(tenantQueue.pollFirst());
@@ -78,9 +72,8 @@ public class DeficitRoundRobinScheduler<T> {
             if (tenantQueue.isEmpty()) {
                 queues.remove(tenantId);
                 deficits.remove(tenantId);
-                activeSet.remove(tenantId);
             } else {
-                deficits.put(tenantId, deficit);
+                deficits.put(tenantId, Math.min(deficit, quantum));
                 activeTenants.addLast(tenantId);
             }
         }

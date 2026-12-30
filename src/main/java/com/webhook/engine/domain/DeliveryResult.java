@@ -8,19 +8,6 @@ public record DeliveryResult(
         boolean shouldAcknowledge,
         boolean leaseExpired
 ) {
-    public DeliveryResult(boolean delivered, int statusCode, String errorMessage, DeliveryStatus resultingStatus) {
-        this(delivered, statusCode, errorMessage, resultingStatus, true, false);
-    }
-
-    public DeliveryResult(
-            boolean delivered,
-            int statusCode,
-            String errorMessage,
-            DeliveryStatus resultingStatus,
-            boolean shouldAcknowledge) {
-        this(delivered, statusCode, errorMessage, resultingStatus, shouldAcknowledge, false);
-    }
-
     public static DeliveryResult success(int statusCode) {
         return new DeliveryResult(true, statusCode, null, DeliveryStatus.DELIVERED, true, false);
     }
@@ -34,10 +21,10 @@ public record DeliveryResult(
     }
 
     public static DeliveryResult deferred(String reason) {
-        return new DeliveryResult(false, 0, reason, DeliveryStatus.RETRY_SCHEDULED, false, false);
+        return new DeliveryResult(false, 0, reason, null, false, false);
     }
 
     public static DeliveryResult expiredLease() {
-        return new DeliveryResult(false, 0, "Delivery lease expired", DeliveryStatus.RETRY_SCHEDULED, false, true);
+        return new DeliveryResult(false, 0, "Delivery lease expired", null, false, true);
     }
 }

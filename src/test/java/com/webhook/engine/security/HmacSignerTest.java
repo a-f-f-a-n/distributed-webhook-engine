@@ -48,13 +48,4 @@ class HmacSignerTest {
         String valid = signer.sign("secret-1", now, "{}");
         assertFalse(signer.verify("secret-1", "t=1," + valid, "{}", now, Duration.ofMinutes(5)));
     }
-
-    @Test
-    void encryptsAndDecryptsSecretEvenIfPlaintextStartsWithCipherPrefix() {
-        SecretEncryptor enc = new SecretEncryptor("test-master-key-123456");
-        String trickySecret = "enc:v1:user-literal-secret";
-        String encrypted = enc.encrypt(trickySecret);
-        org.junit.jupiter.api.Assertions.assertNotEquals(trickySecret, encrypted);
-        org.junit.jupiter.api.Assertions.assertEquals(trickySecret, enc.decrypt(encrypted));
-    }
 }

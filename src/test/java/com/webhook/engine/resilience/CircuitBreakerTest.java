@@ -13,9 +13,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CircuitBreakerTest {
 
+    private final MutableClock clock = new MutableClock(Instant.parse("2026-12-02T12:00:00Z"));
+
     @Test
     void transitionsThroughClosedOpenHalfOpenAndBackToClosed() {
-        MutableClock clock = new MutableClock(Instant.parse("2026-12-02T12:00:00Z"));
         CircuitBreaker cb = new CircuitBreaker(3, Duration.ofSeconds(30), 2, clock);
 
         assertEquals(State.CLOSED, cb.getState("ep-1"));
@@ -44,7 +45,6 @@ class CircuitBreakerTest {
 
     @Test
     void reopensIfHalfOpenProbeFails() {
-        MutableClock clock = new MutableClock(Instant.parse("2026-12-02T12:00:00Z"));
         CircuitBreaker cb = new CircuitBreaker(1, Duration.ofSeconds(10), 1, clock);
 
         cb.recordFailure("ep-1");
@@ -61,7 +61,6 @@ class CircuitBreakerTest {
 
     @Test
     void tripsOnSlidingWindowFailureRateEvenWithInterleavedSuccesses() {
-        MutableClock clock = new MutableClock(Instant.parse("2026-12-02T12:00:00Z"));
         CircuitBreaker cb = new CircuitBreaker(5, 0.6, 5, Duration.ofSeconds(30), 1, clock);
 
         // 3 failures + 2 successes = 60% failure rate over 5 calls (non-consecutive)
@@ -78,7 +77,6 @@ class CircuitBreakerTest {
 
     @Test
     void limitsConcurrentHalfOpenProbesToOne() {
-        MutableClock clock = new MutableClock(Instant.parse("2026-12-02T12:00:00Z"));
         CircuitBreaker cb = new CircuitBreaker(1, Duration.ofSeconds(10), 1, clock);
 
         cb.recordFailure("ep-3");
@@ -96,7 +94,6 @@ class CircuitBreakerTest {
 
     @Test
     void releasesHalfOpenProbeWhenNotCompleted() {
-        MutableClock clock = new MutableClock(Instant.parse("2026-12-02T12:00:00Z"));
         CircuitBreaker cb = new CircuitBreaker(1, Duration.ofSeconds(10), 1, clock);
 
         cb.recordFailure("ep-4");
@@ -111,7 +108,6 @@ class CircuitBreakerTest {
 
     @Test
     void lateFailureWhileAlreadyOpenDoesNotExtendOpenDuration() {
-        MutableClock clock = new MutableClock(Instant.parse("2026-12-02T12:00:00Z"));
         CircuitBreaker cb = new CircuitBreaker(1, Duration.ofSeconds(10), 1, clock);
 
         cb.recordFailure("ep-5");

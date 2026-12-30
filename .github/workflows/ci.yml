@@ -30,6 +30,3 @@ jobs:
         with:
           name: jacoco-report
           path: target/site/jacoco
-
-      - name: Package application
-        run: mvn -B package -DskipTests

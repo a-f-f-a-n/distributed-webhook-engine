@@ -13,9 +13,11 @@ import org.apache.hc.core5.http.ContentType;
 import org.apache.hc.core5.http.io.entity.StringEntity;
 import org.apache.hc.core5.util.Timeout;
 
+import jakarta.annotation.PreDestroy;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
+import java.net.URI;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.security.Security;
@@ -30,6 +32,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort, AutoCloseable {
 
     private static final int MAX_RESPONSE_BYTES = 16 * 1024;
+    private static final int MAX_DRAIN_2XX_BYTES = 4096;
     private static final int MAX_CONN_TOTAL = 128;
     private static final int MAX_CONN_PER_ROUTE = 32;
 
@@ -41,10 +44,6 @@ public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort, Auto
     private final UrlValidator urlValidator;
     private final Duration totalDeadline;
     private final ScheduledExecutorService deadlineScheduler;
-
-    public JavaHttpWebhookClientAdapter(Duration connectTimeout, Duration requestTimeout) {
-        this(connectTimeout, requestTimeout, new UrlValidator(false));
-    }
 
     public JavaHttpWebhookClientAdapter(Duration connectTimeout, Duration requestTimeout, UrlValidator urlValidator) {
         this.urlValidator = urlValidator;
@@ -94,7 +93,7 @@ public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort, Auto
 
     @Override
     public HttpResponse post(String url, String body, Map<String, String> headers) {
-        java.net.URI targetUri;
+        URI targetUri;
         try {
             targetUri = urlValidator.parseAndValidateUri(url);
         } catch (IllegalArgumentException e) {
@@ -124,7 +123,7 @@ public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort, Auto
                     var entity = response.getEntity();
                     if (entity != null) {
                         long contentLength = entity.getContentLength();
-                        if (contentLength > 0 && contentLength <= 4096) {
+                        if (contentLength > 0 && contentLength <= MAX_DRAIN_2XX_BYTES) {
                             readBounded(entity.getContent(), post);
                         } else if (contentLength != 0) {
                             post.abort();
@@ -147,7 +146,7 @@ public class JavaHttpWebhookClientAdapter implements WebhookHttpClientPort, Auto
         }
     }
 
-    @jakarta.annotation.PreDestroy
+    @PreDestroy
     @Override
     public void close() throws IOException {
         deadlineScheduler.shutdownNow();

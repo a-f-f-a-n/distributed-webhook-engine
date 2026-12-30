@@ -34,9 +34,6 @@ public class SlidingWindowRingBuffer {
     }
 
     public void reset() {
-        for (int i = 0; i < failures.length; i++) {
-            failures[i] = false;
-        }
         index = 0;
         count = 0;
         failureCount = 0;

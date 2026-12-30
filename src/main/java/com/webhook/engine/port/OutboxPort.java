@@ -29,16 +29,6 @@ public interface OutboxPort {
                 Destination destination,
                 int delaySeconds,
                 WebhookEvent event,
-                int attempts) {
-            this(id, eventId, destination, delaySeconds, event, null, attempts, null);
-        }
-
-        public OutboxEntry(
-                long id,
-                String eventId,
-                Destination destination,
-                int delaySeconds,
-                WebhookEvent event,
                 int attempts,
                 String leaseToken) {
             this(id, eventId, destination, delaySeconds, event, null, attempts, leaseToken);
@@ -49,28 +39,11 @@ public interface OutboxPort {
 
     List<OutboxEntry> claimBatch(int limit, Duration leaseDuration);
 
-    void markSent(long outboxId);
+    boolean markSent(long outboxId, String leaseToken);
 
-    default boolean markSent(long outboxId, String leaseToken) {
-        markSent(outboxId);
-        return true;
-    }
+    boolean markFailed(long outboxId, String leaseToken, Instant nextAvailableAt);
 
-    void markFailed(long outboxId, Instant nextAvailableAt);
-
-    default boolean markFailed(long outboxId, String leaseToken, Instant nextAvailableAt) {
-        markFailed(outboxId, nextAvailableAt);
-        return true;
-    }
-
-    void markDead(long outboxId);
-
-    default boolean markDead(long outboxId, String leaseToken) {
-        markDead(outboxId);
-        return true;
-    }
-
-    int replayFailedOutbox();
+    boolean markDead(long outboxId, String leaseToken);
 
     int replayFailedOutbox(String tenantId);
 

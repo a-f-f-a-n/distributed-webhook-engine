@@ -1,5 +1,5 @@
 import http from 'k6/http';
-import { check, sleep } from 'k6';
+import { check } from 'k6';
 import { Counter } from 'k6/metrics';
 
 const acceptedEvents = new Counter('webhook_events_accepted');
@@ -44,7 +44,6 @@ export function setup() {
   const steadyRes = http.post(
     `${BASE_URL}/api/v1/endpoints`,
     JSON.stringify({
-      tenantId: 'tenant-default',
       targetUrl: TARGET_URL,
       signingSecret: 'whsec_steady_loadtest',
       maxRequestsPerSecond: 50,
@@ -52,11 +51,13 @@ export function setup() {
     }),
     { headers: { 'Content-Type': 'application/json', 'X-Api-Key': STEADY_API_KEY } }
   );
+  if (steadyRes.status !== 201) {
+    throw new Error(`Failed to register steady endpoint: ${steadyRes.status} ${steadyRes.body}`);
+  }
 
   const burstRes = http.post(
     `${BASE_URL}/api/v1/endpoints`,
     JSON.stringify({
-      tenantId: 'tenant-b',
       targetUrl: TARGET_URL,
       signingSecret: 'whsec_noisy_loadtest',
       maxRequestsPerSecond: 20,
@@ -64,6 +65,9 @@ export function setup() {
     }),
     { headers: { 'Content-Type': 'application/json', 'X-Api-Key': BURST_API_KEY } }
   );
+  if (burstRes.status !== 201) {
+    throw new Error(`Failed to register burst endpoint: ${burstRes.status} ${burstRes.body}`);
+  }
 
   return {
     steadyEndpointId: steadyRes.json('id'),
@@ -100,7 +104,6 @@ function sendEvent(endpointId, apiKey, tenantTag, eventType) {
 
 export function dispatchSteady(data) {
   sendEvent(data.steadyEndpointId, STEADY_API_KEY, 'steady', 'invoice.paid');
-  sleep(0.01);
 }
 
 export function dispatchBurst(data) {
