@@ -800,7 +800,7 @@ class WebhookDeliveryEngineTest {
                 .anyMatch(c -> c.bucket(java.util.concurrent.TimeUnit.SECONDS) == 600.0));
 
         engine.pollAndDeliver();
-        assertEquals(1.0, registry.counter("webhook.delivery.polls").count());
+        assertEquals(2.0, registry.counter("webhook.delivery.polls").count());
         assertEquals(1.0, registry.counter("webhook.delivery.polled_messages").count());
 
         WebhookEvent futureEvt = new WebhookEvent(
@@ -813,5 +813,109 @@ class WebhookDeliveryEngineTest {
         assertEquals(1.0, registry.counter("webhook.delivery.visibility_reschedule.calls").count());
         assertEquals(1.0, registry.counter("webhook.delivery.visibility_reschedule.items").count());
         engine.close();
+    }
+
+    @Test
+    void skipsDatabaseLookupWhenEndpointConcurrencyIsSaturated() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger findCalls = new java.util.concurrent.atomic.AtomicInteger();
+        InMemoryWebhookRepositoryAdapter countingRepo = new InMemoryWebhookRepositoryAdapter() {
+            @Override
+            public java.util.Optional<WebhookEvent> findEventById(String eventId) {
+                findCalls.incrementAndGet();
+                return super.findEventById(eventId);
+            }
+        };
+        countingRepo.saveEndpoint(endpoint);
+
+        java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(8);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        WebhookDeliveryEngine engine = engineBuilder(countingRepo, queue, (url, body, headers) -> {
+            entered.countDown();
+            try {
+                release.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return new HttpResponse(200, "ok", null);
+        }).rateLimiter((k, c, r) -> true).build();
+
+        try (var exec = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int i = 0; i < 8; i++) {
+                WebhookEvent evt = new WebhookEvent(
+                        "evt-adm-" + i, "ep-1", "ping", "{}", Map.of(), 0,
+                        DeliveryStatus.PENDING, clock.instant(), null, null);
+                countingRepo.saveEvent(evt);
+                exec.submit(() -> engine.deliver(evt));
+            }
+            assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            int callsBeforeOverflow = findCalls.get();
+
+            WebhookEvent overflow = new WebhookEvent(
+                    "evt-adm-overflow", "ep-1", "ping", "{}", Map.of(), 0,
+                    DeliveryStatus.PENDING, clock.instant(), null, null);
+            countingRepo.saveEvent(overflow);
+            DeliveryResult res = engine.deliver(overflow);
+            assertEquals("Endpoint concurrency limit reached", res.errorMessage());
+            assertEquals(callsBeforeOverflow, findCalls.get());
+            release.countDown();
+        }
+        engine.close();
+    }
+
+    @Test
+    void buffersOverflowLocallyBatchesExcessVisibilityAndFlushesOnClose() throws Exception {
+        java.util.List<Integer> visibilityBatchSizes = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        java.util.List<String> visibilityHandles = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        InMemoryWebhookQueueAdapter batchVisQueue = new InMemoryWebhookQueueAdapter(clock) {
+            @Override
+            public boolean supportsVisibilityReschedule() {
+                return true;
+            }
+
+            @Override
+            public java.util.List<String> rescheduleVisibilityBatch(java.util.List<VisibilityChange> changes) {
+                visibilityBatchSizes.add(changes.size());
+                java.util.List<String> ok = new java.util.ArrayList<>();
+                for (VisibilityChange c : changes) {
+                    visibilityHandles.add(c.receiptHandle());
+                    ok.add(c.receiptHandle());
+                }
+                return ok;
+            }
+        };
+
+        // 8 active + 16 buffered per endpoint = 24 local; sending 26 forces 2 excess batched reschedules immediately,
+        // and close() flushes remaining buffered items.
+        java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(8);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        io.micrometer.core.instrument.simple.SimpleMeterRegistry registry =
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        WebhookDeliveryEngine engine = engineBuilder(repository, batchVisQueue, (url, body, headers) -> {
+            entered.countDown();
+            try {
+                release.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return new HttpResponse(200, "ok", null);
+        }).rateLimiter((k, c, r) -> true).meterRegistry(registry).maxInFlightDeliveries(32).build();
+
+        for (int i = 0; i < 26; i++) {
+            engine.submit(new WebhookEvent(
+                    "evt-buf-" + i, "ep-1", "ping", "{}", Map.of(), 0,
+                    DeliveryStatus.PENDING, clock.instant(), null, null));
+        }
+
+        Thread poller = Thread.ofVirtual().start(engine::pollAndDeliver);
+        assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        Thread.sleep(100);
+        // Release active workers before closing so all 24 local events drain via buffer; 2 excess were visibility-rescheduled
+        release.countDown();
+        poller.join(5000);
+        engine.close();
+
+        assertFalse(visibilityBatchSizes.isEmpty());
+        assertTrue(visibilityHandles.size() >= 2);
+        assertEquals(0.0, registry.get("webhook.delivery.buffer.size").gauge().value(), 1e-6);
     }
 }

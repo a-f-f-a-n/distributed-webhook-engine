@@ -294,6 +294,51 @@ class SqsWebhookQueueAdapterTest {
         assertEquals(1, captor.getValue().visibilityTimeout());
     }
 
+    @Test
+    void reschedulesVisibilityBatchChunksDeduplicatesAndHandlesPartialFailures() {
+        org.junit.jupiter.api.Assertions.assertTrue(adapter.supportsVisibilityReschedule());
+        List<com.webhook.engine.port.WebhookQueuePort.VisibilityChange> changes = new java.util.ArrayList<>();
+        changes.add(new com.webhook.engine.port.WebhookQueuePort.VisibilityChange("rh-0", 2));
+        changes.add(new com.webhook.engine.port.WebhookQueuePort.VisibilityChange("rh-0", 15)); // duplicate -> keep max 15
+        changes.add(new com.webhook.engine.port.WebhookQueuePort.VisibilityChange(" ", 5)); // blank ignored
+        for (int i = 1; i < 12; i++) {
+            changes.add(new com.webhook.engine.port.WebhookQueuePort.VisibilityChange("rh-" + i, i == 1 ? 0 : (i == 2 ? 99999 : i)));
+        }
+
+        when(sqsClient.changeMessageVisibilityBatch(
+                any(software.amazon.awssdk.services.sqs.model.ChangeMessageVisibilityBatchRequest.class)))
+                .thenAnswer(inv -> {
+                    software.amazon.awssdk.services.sqs.model.ChangeMessageVisibilityBatchRequest req = inv.getArgument(0);
+                    List<software.amazon.awssdk.services.sqs.model.ChangeMessageVisibilityBatchResultEntry> ok = new java.util.ArrayList<>();
+                    List<software.amazon.awssdk.services.sqs.model.BatchResultErrorEntry> fail = new java.util.ArrayList<>();
+                    for (var e : req.entries()) {
+                        if ("rh-3".equals(e.receiptHandle())) {
+                            fail.add(software.amazon.awssdk.services.sqs.model.BatchResultErrorEntry.builder()
+                                    .id(e.id()).code("ReceiptHandleIsInvalid").senderFault(true).message("bad").build());
+                        } else {
+                            ok.add(software.amazon.awssdk.services.sqs.model.ChangeMessageVisibilityBatchResultEntry.builder()
+                                    .id(e.id()).build());
+                        }
+                    }
+                    return software.amazon.awssdk.services.sqs.model.ChangeMessageVisibilityBatchResponse.builder()
+                            .successful(ok).failed(fail).build();
+                });
+
+        List<String> succeeded = adapter.rescheduleVisibilityBatch(changes);
+        assertEquals(11, succeeded.size());
+        org.junit.jupiter.api.Assertions.assertFalse(succeeded.contains("rh-3"));
+
+        ArgumentCaptor<software.amazon.awssdk.services.sqs.model.ChangeMessageVisibilityBatchRequest> captor =
+                ArgumentCaptor.forClass(software.amazon.awssdk.services.sqs.model.ChangeMessageVisibilityBatchRequest.class);
+        verify(sqsClient, org.mockito.Mockito.times(2)).changeMessageVisibilityBatch(captor.capture());
+        var first = captor.getAllValues().get(0).entries();
+        assertEquals(10, first.size());
+        assertEquals(15, first.get(0).visibilityTimeout());
+        assertEquals(1, first.get(1).visibilityTimeout());
+        assertEquals(43_200, first.get(2).visibilityTimeout());
+        assertEquals(2, captor.getAllValues().get(1).entries().size());
+    }
+
     private WebhookEvent sampleEvent() {
         return new WebhookEvent(
                 "evt-1", "ep-1", "order.created", "{\"id\":1}",

@@ -52,7 +52,14 @@ public interface WebhookQueuePort {
         return new BatchEnqueueResult(succeeded, failed);
     }
 
+    record VisibilityChange(String receiptHandle, int delaySeconds) {
+    }
+
     List<QueueMessage> poll(int maxMessages);
+
+    default List<QueueMessage> poll(int maxMessages, int firstPageWaitSeconds) {
+        return poll(maxMessages);
+    }
 
     void acknowledge(String receiptHandle);
 
@@ -62,7 +69,24 @@ public interface WebhookQueuePort {
         }
     }
 
+    default boolean supportsVisibilityReschedule() {
+        return false;
+    }
+
     default boolean rescheduleVisibility(String receiptHandle, int delaySeconds) {
         return false;
+    }
+
+    default List<String> rescheduleVisibilityBatch(List<VisibilityChange> changes) {
+        if (changes == null || changes.isEmpty()) {
+            return List.of();
+        }
+        List<String> succeeded = new ArrayList<>(changes.size());
+        for (VisibilityChange change : changes) {
+            if (change != null && rescheduleVisibility(change.receiptHandle(), change.delaySeconds())) {
+                succeeded.add(change.receiptHandle());
+            }
+        }
+        return succeeded;
     }
 }

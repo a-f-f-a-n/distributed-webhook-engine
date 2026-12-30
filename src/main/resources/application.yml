@@ -28,7 +28,7 @@ webhook:
     circuit-breaker-half-open-success-threshold: 2
     http-connect-timeout-ms: 3000
     http-request-timeout-ms: 5000
-    poll-interval-ms: 200
+    poll-interval-ms: 25
     max-event-age-hours: 24
   aws:
     enabled: false

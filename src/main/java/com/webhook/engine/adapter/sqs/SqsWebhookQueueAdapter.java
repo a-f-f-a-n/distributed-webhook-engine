@@ -9,6 +9,8 @@ import org.slf4j.LoggerFactory;
 import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
 import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.model.BatchRequestTooLongException;
+import software.amazon.awssdk.services.sqs.model.ChangeMessageVisibilityBatchRequest;
+import software.amazon.awssdk.services.sqs.model.ChangeMessageVisibilityBatchRequestEntry;
 import software.amazon.awssdk.services.sqs.model.ChangeMessageVisibilityRequest;
 import software.amazon.awssdk.services.sqs.model.DeleteMessageBatchRequest;
 import software.amazon.awssdk.services.sqs.model.DeleteMessageBatchRequestEntry;
@@ -214,11 +216,16 @@ public class SqsWebhookQueueAdapter implements WebhookQueuePort {
 
     @Override
     public List<QueueMessage> poll(int maxMessages) {
+        return poll(maxMessages, 1);
+    }
+
+    @Override
+    public List<QueueMessage> poll(int maxMessages, int firstPageWaitSeconds) {
         if (maxMessages <= 0) {
             return List.of();
         }
         List<QueueMessage> valid = new ArrayList<>(Math.min(maxMessages, 32));
-        int waitSeconds = 1;
+        int waitSeconds = Math.max(0, Math.min(20, firstPageWaitSeconds));
         while (valid.size() < maxMessages) {
             int remaining = maxMessages - valid.size();
             int capped = Math.min(MAX_SQS_BATCH_SIZE, remaining);
@@ -309,6 +316,11 @@ public class SqsWebhookQueueAdapter implements WebhookQueuePort {
     }
 
     @Override
+    public boolean supportsVisibilityReschedule() {
+        return true;
+    }
+
+    @Override
     public boolean rescheduleVisibility(String receiptHandle, int delaySeconds) {
         if (receiptHandle == null || receiptHandle.isBlank()) {
             return false;
@@ -325,6 +337,65 @@ public class SqsWebhookQueueAdapter implements WebhookQueuePort {
             log.warn("Failed to reschedule SQS message visibility timeout: {}", ex.getMessage());
             return false;
         }
+    }
+
+    @Override
+    public List<String> rescheduleVisibilityBatch(List<VisibilityChange> changes) {
+        if (changes == null || changes.isEmpty()) {
+            return List.of();
+        }
+        Map<String, Integer> deduped = new LinkedHashMap<>(changes.size());
+        for (VisibilityChange change : changes) {
+            if (change == null || change.receiptHandle() == null || change.receiptHandle().isBlank()) {
+                continue;
+            }
+            int clamped = Math.max(1, Math.min(MAX_VISIBILITY_TIMEOUT_SECONDS, change.delaySeconds()));
+            deduped.merge(change.receiptHandle(), clamped, Math::max);
+        }
+        if (deduped.isEmpty()) {
+            return List.of();
+        }
+        List<Map.Entry<String, Integer>> entries = new ArrayList<>(deduped.entrySet());
+        List<String> succeeded = new ArrayList<>(entries.size());
+        for (int start = 0; start < entries.size(); start += MAX_SQS_BATCH_SIZE) {
+            int end = Math.min(start + MAX_SQS_BATCH_SIZE, entries.size());
+            List<ChangeMessageVisibilityBatchRequestEntry> batchEntries = new ArrayList<>(end - start);
+            Map<String, String> handleById = new LinkedHashMap<>(end - start);
+            for (int i = start; i < end; i++) {
+                String id = "vis-" + (i - start);
+                Map.Entry<String, Integer> entry = entries.get(i);
+                handleById.put(id, entry.getKey());
+                batchEntries.add(ChangeMessageVisibilityBatchRequestEntry.builder()
+                        .id(id)
+                        .receiptHandle(entry.getKey())
+                        .visibilityTimeout(entry.getValue())
+                        .build());
+            }
+            try {
+                var response = sqsClient.changeMessageVisibilityBatch(ChangeMessageVisibilityBatchRequest.builder()
+                        .queueUrl(queueUrl)
+                        .entries(batchEntries)
+                        .build());
+                if (response != null) {
+                    if (response.hasSuccessful()) {
+                        for (var ok : response.successful()) {
+                            String handle = handleById.get(ok.id());
+                            if (handle != null) {
+                                succeeded.add(handle);
+                            }
+                        }
+                    }
+                    if (response.hasFailed() && !response.failed().isEmpty()) {
+                        log.warn("Failed to reschedule {} SQS message visibility timeouts in batch: {}",
+                                response.failed().size(), response.failed());
+                    }
+                }
+            } catch (RuntimeException ex) {
+                log.warn("Failed to reschedule SQS message visibility batch of {}: {}",
+                        batchEntries.size(), ex.getMessage());
+            }
+        }
+        return succeeded;
     }
 
     private void sendMessage(String targetQueueUrl, WebhookEvent event, int delaySeconds) {

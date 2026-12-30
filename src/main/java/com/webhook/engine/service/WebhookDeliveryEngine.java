@@ -78,6 +78,16 @@ public class WebhookDeliveryEngine implements AutoCloseable {
     private final int maxInFlight;
     private final java.util.concurrent.ConcurrentLinkedQueue<String> pendingAcks =
             new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private final java.util.concurrent.ConcurrentLinkedQueue<WebhookQueuePort.VisibilityChange> pendingVisibilityChanges =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private final java.util.concurrent.locks.ReentrantLock dispatchBufferLock =
+            new java.util.concurrent.locks.ReentrantLock();
+    private final java.util.concurrent.locks.Condition slotReleasedCondition =
+            dispatchBufferLock.newCondition();
+    private final java.util.LinkedHashMap<String, java.util.Deque<BufferedMessage>> localOverflowByEndpoint =
+            new java.util.LinkedHashMap<>();
+    private final java.util.concurrent.atomic.AtomicInteger bufferedCount =
+            new java.util.concurrent.atomic.AtomicInteger(0);
     private final com.webhook.engine.resilience.AdaptiveEndpointController endpointController;
     private final ExecutorService deliveryExecutor =
             Executors.newVirtualThreadPerTaskExecutor();
@@ -86,6 +96,15 @@ public class WebhookDeliveryEngine implements AutoCloseable {
     private static final Duration DEFAULT_DELIVERY_LEASE = Duration.ofSeconds(30);
     private static final Duration DEFAULT_MAX_EVENT_AGE = Duration.ofHours(24);
     private static final int ACK_BATCH_SIZE = 10;
+    private static final int VISIBILITY_BATCH_SIZE = 10;
+    private static final int MAX_POLL_ROUNDS_PER_TICK = 25;
+    private static final long MAX_TICK_ELAPSED_MS = 1_500L;
+    private static final long MAX_BUFFER_DWELL_MS = 5_000L;
+    private static final int MAX_PER_ENDPOINT_BUFFERED = MAX_IN_FLIGHT_PER_ENDPOINT * 2;
+
+    private record BufferedMessage(QueueMessage message, long receivedAtMillis) {}
+
+    private final int maxTotalBuffered;
 
     private final int maxAttempts;
     private final Duration deliveryLeaseDuration;
@@ -160,6 +179,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
             throw new IllegalArgumentException("maxEventAge must be > 0");
         }
         this.maxInFlight = b.maxInFlightDeliveries;
+        this.maxTotalBuffered = this.maxInFlight * 2;
         this.inFlightSemaphore = new Semaphore(this.maxInFlight);
         this.maxAttempts = b.maxAttempts;
         this.deliveryLeaseDuration = b.deliveryLeaseDuration;
@@ -208,6 +228,9 @@ public class WebhookDeliveryEngine implements AutoCloseable {
                 .register(registry);
         Gauge.builder("webhook.delivery.in_flight", this.inFlightSemaphore,
                 sem -> this.maxInFlight - sem.availablePermits())
+                .register(registry);
+        Gauge.builder("webhook.delivery.buffer.size", this.bufferedCount,
+                java.util.concurrent.atomic.AtomicInteger::get)
                 .register(registry);
     }
 
@@ -322,54 +345,234 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         return replayed;
     }
 
-    @Scheduled(fixedDelayString = "${webhook.engine.poll-interval-ms:200}")
+    @Scheduled(fixedDelayString = "${webhook.engine.poll-interval-ms:25}")
     public void pollAndDeliver() {
-        flushPendingAcks();
-        int availablePermits = inFlightSemaphore.availablePermits();
-        if (availablePermits <= 0) {
-            return;
-        }
-        int batchLimit = Math.min(maxInFlight, availablePermits);
-        pollsCounter.increment();
-        List<QueueMessage> polled = queue.poll(batchLimit);
-        if (!polled.isEmpty()) {
-            polledMessagesCounter.increment(polled.size());
-        }
-        for (QueueMessage msg : polled) {
-            String tenantKey = resolveEndpoint(msg.event().endpointId())
-                    .map(WebhookEndpoint::tenantId)
-                    .orElse(msg.event().endpointId());
-            scheduler.enqueue(tenantKey, msg);
-        }
-        List<QueueMessage> fairBatch = scheduler.pollBatch(batchLimit);
-        if (fairBatch.isEmpty()) {
-            return;
-        }
-        for (QueueMessage msg : fairBatch) {
-            if (!inFlightSemaphore.tryAcquire()) {
-                // Leave unacknowledged in SQS rather than holding in local scheduler memory
-                continue;
+        long tickStartNanos = System.nanoTime();
+        for (int round = 0; round < MAX_POLL_ROUNDS_PER_TICK; round++) {
+            if (round > 0 && TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - tickStartNanos) >= MAX_TICK_ELAPSED_MS) {
+                break;
             }
-            try {
-                deliveryExecutor.submit(() -> {
-                    try {
-                        DeliveryResult result = deliver(msg.event(), msg.receiptHandle());
-                        if (result.shouldAcknowledge()) {
-                            enqueueAck(msg.receiptHandle());
-                        }
-                    } catch (RuntimeException ex) {
-                        log.error("Unexpected failure delivering event {}; leaving unacknowledged for recovery",
-                                msg.event().eventId(), ex);
-                    } finally {
-                        inFlightSemaphore.release();
-                        if (inFlightSemaphore.availablePermits() >= maxInFlight) {
-                            flushPendingAcks();
-                        }
+            flushPendingAcks();
+            flushPendingVisibilityChanges();
+            evictExpiredBufferedMessages();
+
+            int dispatchedFromBuffer = dispatchBufferedMessages();
+            int pollBudget = Math.min(inFlightSemaphore.availablePermits(),
+                    Math.max(0, maxTotalBuffered - bufferedCount.get()));
+
+            List<QueueMessage> polled = List.of();
+            if (pollBudget > 0) {
+                int firstWaitSeconds = (round == 0 && bufferedCount.get() == 0) ? 1 : 0;
+                pollsCounter.increment();
+                polled = queue.poll(pollBudget, firstWaitSeconds);
+                if (!polled.isEmpty()) {
+                    polledMessagesCounter.increment(polled.size());
+                    for (QueueMessage msg : polled) {
+                        String tenantKey = resolveEndpoint(msg.event().endpointId())
+                                .map(WebhookEndpoint::tenantId)
+                                .orElse(msg.event().endpointId());
+                        scheduler.enqueue(tenantKey, msg);
                     }
-                });
-            } catch (RejectedExecutionException ex) {
+                    List<QueueMessage> fairBatch = scheduler.pollBatch(polled.size());
+                    dispatchFairBatch(fairBatch);
+                }
+            }
+
+            if (polled.isEmpty() && dispatchedFromBuffer == 0) {
+                int pendingBuf = bufferedCount.get();
+                if (pendingBuf > 0 && inFlightSemaphore.availablePermits() < maxInFlight) {
+                    awaitSlotRelease(25);
+                    continue;
+                }
+                break;
+            }
+        }
+        flushPendingAcks();
+        flushPendingVisibilityChanges();
+    }
+
+    private void dispatchFairBatch(List<QueueMessage> fairBatch) {
+        for (QueueMessage msg : fairBatch) {
+            String endpointId = msg.event().endpointId();
+            if (inFlightSemaphore.tryAcquire()) {
+                if (endpointController.tryAcquireSlot(endpointId)) {
+                    submitAcquiredDelivery(msg, endpointId);
+                    continue;
+                }
                 inFlightSemaphore.release();
             }
+            deferredConcurrencyCounter.increment();
+            if (!bufferOrDefer(msg)) {
+                enqueueVisibilityReschedule(msg.receiptHandle(), 2);
+            }
+        }
+    }
+
+    private boolean bufferOrDefer(QueueMessage msg) {
+        String endpointId = msg.event().endpointId();
+        long nowMs = System.currentTimeMillis();
+        dispatchBufferLock.lock();
+        try {
+            if (bufferedCount.get() >= maxTotalBuffered) {
+                return false;
+            }
+            java.util.Deque<BufferedMessage> deque =
+                    localOverflowByEndpoint.computeIfAbsent(endpointId, k -> new java.util.ArrayDeque<>());
+            if (deque.size() >= MAX_PER_ENDPOINT_BUFFERED) {
+                return false;
+            }
+            deque.addLast(new BufferedMessage(msg, nowMs));
+            bufferedCount.incrementAndGet();
+            return true;
+        } finally {
+            dispatchBufferLock.unlock();
+        }
+    }
+
+    private void evictExpiredBufferedMessages() {
+        long nowMs = System.currentTimeMillis();
+        List<QueueMessage> expired = null;
+        dispatchBufferLock.lock();
+        try {
+            var iter = localOverflowByEndpoint.entrySet().iterator();
+            while (iter.hasNext()) {
+                java.util.Deque<BufferedMessage> deque = iter.next().getValue();
+                while (!deque.isEmpty() && nowMs - deque.peekFirst().receivedAtMillis() >= MAX_BUFFER_DWELL_MS) {
+                    BufferedMessage bm = deque.pollFirst();
+                    bufferedCount.decrementAndGet();
+                    if (expired == null) {
+                        expired = new ArrayList<>();
+                    }
+                    expired.add(bm.message());
+                }
+                if (deque.isEmpty()) {
+                    iter.remove();
+                }
+            }
+        } finally {
+            dispatchBufferLock.unlock();
+        }
+        if (expired != null && queue.supportsVisibilityReschedule()) {
+            for (QueueMessage msg : expired) {
+                enqueueVisibilityReschedule(msg.receiptHandle(), 2);
+            }
+        }
+    }
+
+    private int dispatchBufferedMessages() {
+        List<QueueMessage> toSubmit = new ArrayList<>();
+        List<QueueMessage> circuitOpenDeferred = null;
+        int openSeconds = (int) Math.max(1L, circuitBreaker.getOpenDuration().toSeconds());
+        boolean supportsReschedule = queue.supportsVisibilityReschedule();
+
+        dispatchBufferLock.lock();
+        try {
+            while (!localOverflowByEndpoint.isEmpty() && inFlightSemaphore.availablePermits() > 0) {
+                int dispatchedInPass = 0;
+                List<String> keys = new ArrayList<>(localOverflowByEndpoint.keySet());
+                for (String endpointId : keys) {
+                    java.util.Deque<BufferedMessage> deque = localOverflowByEndpoint.get(endpointId);
+                    if (deque == null || deque.isEmpty()) {
+                        localOverflowByEndpoint.remove(endpointId);
+                        continue;
+                    }
+                    if (supportsReschedule && circuitBreaker.getState(endpointId) == CircuitBreaker.State.OPEN) {
+                        if (circuitOpenDeferred == null) {
+                            circuitOpenDeferred = new ArrayList<>();
+                        }
+                        while (!deque.isEmpty()) {
+                            circuitOpenDeferred.add(deque.pollFirst().message());
+                            bufferedCount.decrementAndGet();
+                        }
+                        localOverflowByEndpoint.remove(endpointId);
+                        continue;
+                    }
+                    if (!inFlightSemaphore.tryAcquire()) {
+                        break;
+                    }
+                    if (!endpointController.tryAcquireSlot(endpointId)) {
+                        inFlightSemaphore.release();
+                        continue;
+                    }
+                    BufferedMessage next = deque.pollFirst();
+                    bufferedCount.decrementAndGet();
+                    toSubmit.add(next.message());
+                    dispatchedInPass++;
+                    localOverflowByEndpoint.remove(endpointId);
+                    if (!deque.isEmpty()) {
+                        localOverflowByEndpoint.put(endpointId, deque);
+                    }
+                }
+                if (dispatchedInPass == 0) {
+                    break;
+                }
+            }
+        } finally {
+            dispatchBufferLock.unlock();
+        }
+
+        if (circuitOpenDeferred != null) {
+            for (QueueMessage msg : circuitOpenDeferred) {
+                circuitOpenCounter.increment();
+                enqueueVisibilityReschedule(msg.receiptHandle(), openSeconds);
+            }
+        }
+        for (QueueMessage msg : toSubmit) {
+            submitAcquiredDelivery(msg, msg.event().endpointId());
+        }
+        return toSubmit.size();
+    }
+
+    private void submitAcquiredDelivery(QueueMessage msg, String endpointId) {
+        try {
+            deliveryExecutor.submit(() -> {
+                try {
+                    DeliveryResult result = deliverInternal(msg.event(), msg.receiptHandle(), true, true);
+                    if (result.shouldAcknowledge()) {
+                        enqueueAck(msg.receiptHandle());
+                    }
+                } catch (RuntimeException ex) {
+                    log.error("Unexpected failure delivering event {}; leaving unacknowledged for recovery",
+                            msg.event().eventId(), ex);
+                } finally {
+                    inFlightSemaphore.release();
+                    if (bufferedCount.get() > 0) {
+                        signalSlotReleased();
+                    }
+                    if (inFlightSemaphore.availablePermits() >= maxInFlight) {
+                        flushPendingAcks();
+                        flushPendingVisibilityChanges();
+                    }
+                }
+            });
+        } catch (RejectedExecutionException ex) {
+            endpointController.releaseSlot(endpointId);
+            inFlightSemaphore.release();
+            if (bufferedCount.get() > 0) {
+                signalSlotReleased();
+            }
+        }
+    }
+
+    private void signalSlotReleased() {
+        dispatchBufferLock.lock();
+        try {
+            slotReleasedCondition.signalAll();
+        } finally {
+            dispatchBufferLock.unlock();
+        }
+    }
+
+    private void awaitSlotRelease(long timeoutMillis) {
+        dispatchBufferLock.lock();
+        try {
+            if (bufferedCount.get() > 0 && inFlightSemaphore.availablePermits() < maxInFlight) {
+                slotReleasedCondition.await(timeoutMillis, TimeUnit.MILLISECONDS);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            dispatchBufferLock.unlock();
         }
     }
 
@@ -408,6 +611,56 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         }
     }
 
+    private void enqueueVisibilityReschedule(String receiptHandle, int delaySeconds) {
+        if (receiptHandle == null || receiptHandle.isBlank()) {
+            return;
+        }
+        pendingVisibilityChanges.add(new WebhookQueuePort.VisibilityChange(receiptHandle, delaySeconds));
+        if (pendingVisibilityChanges.size() >= VISIBILITY_BATCH_SIZE) {
+            flushPendingVisibilityChanges();
+        }
+    }
+
+    void flushPendingVisibilityChanges() {
+        while (true) {
+            List<WebhookQueuePort.VisibilityChange> chunk = new ArrayList<>(VISIBILITY_BATCH_SIZE);
+            while (chunk.size() < VISIBILITY_BATCH_SIZE) {
+                WebhookQueuePort.VisibilityChange change = pendingVisibilityChanges.poll();
+                if (change == null) {
+                    break;
+                }
+                chunk.add(change);
+            }
+            if (chunk.isEmpty()) {
+                return;
+            }
+            visibilityRescheduleCallsCounter.increment();
+            try {
+                List<String> succeeded = queue.rescheduleVisibilityBatch(chunk);
+                if (succeeded != null && !succeeded.isEmpty()) {
+                    visibilityRescheduleItemsCounter.increment(succeeded.size());
+                }
+            } catch (RuntimeException ex) {
+                log.warn("Failed to reschedule batch of {} SQS visibility timeouts; visibility expiry will recover them",
+                        chunk.size(), ex);
+            }
+            if (chunk.size() < VISIBILITY_BATCH_SIZE) {
+                return;
+            }
+        }
+    }
+
+    private boolean rescheduleVisibilityForDelivery(String receiptHandle, int delaySeconds, boolean batchVisibility) {
+        if (receiptHandle == null || receiptHandle.isBlank()) {
+            return false;
+        }
+        if (batchVisibility && queue.supportsVisibilityReschedule()) {
+            enqueueVisibilityReschedule(receiptHandle, delaySeconds);
+            return true;
+        }
+        return recordVisibilityReschedule(receiptHandle, delaySeconds);
+    }
+
     private boolean recordVisibilityReschedule(String receiptHandle, int delaySeconds) {
         visibilityRescheduleCallsCounter.increment();
         visibilityRescheduleItemsCounter.increment();
@@ -426,49 +679,77 @@ public class WebhookDeliveryEngine implements AutoCloseable {
             deliveryExecutor.shutdownNow();
             Thread.currentThread().interrupt();
         }
+        List<QueueMessage> remaining = new ArrayList<>();
+        dispatchBufferLock.lock();
+        try {
+            for (java.util.Deque<BufferedMessage> deque : localOverflowByEndpoint.values()) {
+                while (!deque.isEmpty()) {
+                    remaining.add(deque.pollFirst().message());
+                    bufferedCount.decrementAndGet();
+                }
+            }
+            localOverflowByEndpoint.clear();
+        } finally {
+            dispatchBufferLock.unlock();
+        }
+        if (!remaining.isEmpty() && queue.supportsVisibilityReschedule()) {
+            for (QueueMessage msg : remaining) {
+                enqueueVisibilityReschedule(msg.receiptHandle(), 1);
+            }
+        }
         flushPendingAcks();
+        flushPendingVisibilityChanges();
     }
 
     public DeliveryResult deliver(WebhookEvent incoming) {
-        return deliver(incoming, null);
+        return deliverInternal(incoming, null, false, false);
     }
 
     DeliveryResult deliver(WebhookEvent incoming, String receiptHandle) {
-        WebhookEvent current = repository.findEventById(incoming.eventId()).orElse(incoming);
-        if (current.status() == DeliveryStatus.DELIVERED || current.status() == DeliveryStatus.DEAD_LETTER) {
-            log.debug("Skipping stale message for terminal event {} (status={})", current.eventId(), current.status());
-            return current.status() == DeliveryStatus.DELIVERED
-                    ? DeliveryResult.success(200)
-                    : DeliveryResult.deadLettered(0, current.lastError());
-        }
-        Instant now = clock.instant();
-        if (incoming.replayGeneration() < current.replayGeneration() || incoming.attemptCount() < current.attemptCount()) {
-            log.debug("Skipping stale message for event {} (incoming gen/attempt={}/{} < current {}/{})",
-                    current.eventId(), incoming.replayGeneration(), incoming.attemptCount(),
-                    current.replayGeneration(), current.attemptCount());
-            return DeliveryResult.retryScheduled(0, "Stale message ignored");
-        }
+        return deliverInternal(incoming, receiptHandle, false, false);
+    }
 
-        if (current.nextAttemptAt() != null && current.nextAttemptAt().isAfter(now)) {
-            deferredPrematureRetryCounter.increment();
-            if (receiptHandle != null) {
-                long remainingSeconds = Math.max(1L,
-                        (Duration.between(now, current.nextAttemptAt()).toMillis() + 999L) / 1000L);
-                recordVisibilityReschedule(receiptHandle, (int) Math.min(900L, remainingSeconds));
-            }
-            return DeliveryResult.deferred("Not yet due for retry");
-        }
-
-        if (!endpointController.tryAcquireSlot(current.endpointId())) {
+    private DeliveryResult deliverInternal(
+            WebhookEvent incoming,
+            String receiptHandle,
+            boolean slotAlreadyAcquired,
+            boolean batchVisibility) {
+        String slotEndpointId = incoming.endpointId();
+        if (!slotAlreadyAcquired && !endpointController.tryAcquireSlot(slotEndpointId)) {
             deferredConcurrencyCounter.increment();
             if (receiptHandle != null) {
-                recordVisibilityReschedule(receiptHandle, 1);
+                rescheduleVisibilityForDelivery(receiptHandle, 1, batchVisibility);
             }
             log.debug("Endpoint {} reached per-endpoint concurrency limit ({}); deferring event {}",
-                    current.endpointId(), endpointController.currentConcurrencyLimit(current.endpointId()), current.eventId());
+                    slotEndpointId, endpointController.currentConcurrencyLimit(slotEndpointId), incoming.eventId());
             return DeliveryResult.deferred("Endpoint concurrency limit reached");
         }
         try {
+            WebhookEvent current = repository.findEventById(incoming.eventId()).orElse(incoming);
+            if (current.status() == DeliveryStatus.DELIVERED || current.status() == DeliveryStatus.DEAD_LETTER) {
+                log.debug("Skipping stale message for terminal event {} (status={})", current.eventId(), current.status());
+                return current.status() == DeliveryStatus.DELIVERED
+                        ? DeliveryResult.success(200)
+                        : DeliveryResult.deadLettered(0, current.lastError());
+            }
+            Instant now = clock.instant();
+            if (incoming.replayGeneration() < current.replayGeneration() || incoming.attemptCount() < current.attemptCount()) {
+                log.debug("Skipping stale message for event {} (incoming gen/attempt={}/{} < current {}/{})",
+                        current.eventId(), incoming.replayGeneration(), incoming.attemptCount(),
+                        current.replayGeneration(), current.attemptCount());
+                return DeliveryResult.retryScheduled(0, "Stale message ignored");
+            }
+
+            if (current.nextAttemptAt() != null && current.nextAttemptAt().isAfter(now)) {
+                deferredPrematureRetryCounter.increment();
+                if (receiptHandle != null) {
+                    long remainingSeconds = Math.max(1L,
+                            (Duration.between(now, current.nextAttemptAt()).toMillis() + 999L) / 1000L);
+                    rescheduleVisibilityForDelivery(receiptHandle, (int) Math.min(900L, remainingSeconds), batchVisibility);
+                }
+                return DeliveryResult.deferred("Not yet due for retry");
+            }
+
             CachedEndpoint cachedEndpoint = resolveCachedEndpoint(current.endpointId()).orElse(null);
             if (cachedEndpoint == null || !cachedEndpoint.endpoint.enabled()) {
                 WebhookEvent claimed = repository.tryClaimForDelivery(current, now, now.plus(deliveryLeaseDuration)).orElse(null);
@@ -495,7 +776,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
             if (!circuitBreaker.allowRequest(endpoint.id())) {
                 circuitOpenCounter.increment();
                 int openSeconds = (int) Math.max(1L, circuitBreaker.getOpenDuration().toSeconds());
-                if (receiptHandle != null && recordVisibilityReschedule(receiptHandle, openSeconds)) {
+                if (receiptHandle != null && rescheduleVisibilityForDelivery(receiptHandle, openSeconds, batchVisibility)) {
                     return DeliveryResult.deferred("Circuit breaker OPEN for endpoint " + endpoint.id());
                 }
                 WebhookEvent claimed = repository.tryClaimForDelivery(current, now, now.plus(deliveryLeaseDuration)).orElse(null);
@@ -516,7 +797,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
                     long delayMillis = 1000L + ThreadLocalRandom.current().nextLong(500);
                     Duration delay = Duration.ofMillis(delayMillis);
                     int sqsDelaySeconds = (int) Math.ceil(delayMillis / 1000.0);
-                    if (receiptHandle != null && recordVisibilityReschedule(receiptHandle, sqsDelaySeconds)) {
+                    if (receiptHandle != null && rescheduleVisibilityForDelivery(receiptHandle, sqsDelaySeconds, batchVisibility)) {
                         return DeliveryResult.deferred("Rate limit exceeded");
                     }
                     WebhookEvent claimed = repository.tryClaimForDelivery(current, now, now.plus(deliveryLeaseDuration)).orElse(null);
@@ -646,7 +927,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
                 }
             }
         } finally {
-            endpointController.releaseSlot(current.endpointId());
+            endpointController.releaseSlot(slotEndpointId);
         }
     }
 
