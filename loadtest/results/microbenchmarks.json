@@ -1,0 +1,71 @@
+{
+  "gitSha" : "a1fc32d",
+  "timestamp" : "2026-12-30T03:07:39.657986371Z",
+  "javaVersion" : "21.0.13.0.3",
+  "availableProcessors" : 2,
+  "workers" : 32,
+  "warmupRounds" : 2,
+  "measuredRounds" : 5,
+  "benchmarks" : {
+    "hashed_timing_wheel_vs_scheduled_executor" : {
+      "workload" : "schedule+cancel 5s deadline (32 virtual threads)",
+      "custom" : {
+        "implementation" : "HashedTimingWheel",
+        "totalOps" : 400000,
+        "opsPerSec" : 3044945.25,
+        "avgNsPerOp" : 528.14,
+        "p50Ns" : 126,
+        "p99Ns" : 2627
+      },
+      "baseline" : {
+        "implementation" : "ScheduledThreadPoolExecutor(removeOnCancel=true)",
+        "totalOps" : 400000,
+        "opsPerSec" : 966882.86,
+        "avgNsPerOp" : 17293.84,
+        "p50Ns" : 536,
+        "p99Ns" : 244755
+      },
+      "throughputSpeedup" : 3.15
+    },
+    "sieve_cache_vs_synchronized_lru" : {
+      "workload" : "80% hot [0,512) / 20% cold [512,8192) get+put (32 virtual threads)",
+      "custom" : {
+        "implementation" : "SieveCache(4096)",
+        "totalOps" : 800000,
+        "opsPerSec" : 4936697.13,
+        "avgNsPerOp" : 316.58,
+        "p50Ns" : 102,
+        "p99Ns" : 1227
+      },
+      "baseline" : {
+        "implementation" : "Collections.synchronizedMap(LinkedHashMap LRU, 4096)",
+        "totalOps" : 800000,
+        "opsPerSec" : 3671544.21,
+        "avgNsPerOp" : 478.41,
+        "p50Ns" : 125,
+        "p99Ns" : 1419
+      },
+      "throughputSpeedup" : 1.34
+    },
+    "cas_gcra_vs_synchronized_token_bucket" : {
+      "workload" : "tryAcquire contending on 4 hot keys (32 virtual threads)",
+      "custom" : {
+        "implementation" : "CAS GCRA TokenBucketRateLimiter",
+        "totalOps" : 800000,
+        "opsPerSec" : 5598809.82,
+        "avgNsPerOp" : 302.25,
+        "p50Ns" : 155,
+        "p99Ns" : 1572
+      },
+      "baseline" : {
+        "implementation" : "Synchronized per-bucket TokenBucket",
+        "totalOps" : 800000,
+        "opsPerSec" : 5851882.23,
+        "avgNsPerOp" : 276.22,
+        "p50Ns" : 89,
+        "p99Ns" : 387
+      },
+      "throughputSpeedup" : 0.96
+    }
+  }
+}

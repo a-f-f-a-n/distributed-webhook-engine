@@ -137,14 +137,16 @@ Local dev keys: `dev-api-key` (`tenant-default`) and `tenant-b-key` (`tenant-b`)
 
 ## Benchmarks & Observability
 
-Measured on a 2 vCPU / 7.8 GiB RAM Linux host against PostgreSQL 16, LocalStack 3.8 SQS, and Redis 7:
+Measured on a 2 vCPU / 7.8 GiB RAM Linux host against PostgreSQL 16 (`V1`–`V7`), LocalStack 3.8 SQS, and Redis 7 (reproducible via [`loadtest/run-benchmarks.sh`](./loadtest/run-benchmarks.sh); raw outputs in [`loadtest/results/`](./loadtest/results/)):
 
-- **Noisy-Neighbor Isolation (`k6`, 30s):** A steady tenant (`25 req/s`) ran alongside a bursting tenant (`150 req/s`). Out of **3,840** total requests (**3,369** accepted), the steady tenant saw **0.00% errors** (`0 / 751`), `p95 = 81.99 ms` ingress latency, and `0` failed outbox rows.
-- **2-Instance Horizontal Scaling:** Two engine instances (`:8080` and `:8082`) sharing PostgreSQL, SQS, and Redis processed **1,500 / 1,500 unique deliveries** with **0 duplicates** (`79.2 req/s` ingest). With a global Redis rate limit of `10 req/s` (`10` burst), both instances combined delivered **19** requests in `1.1s` (proving shared global throttling).
+- **Before (`e66bf1a`) vs. After (`a1fc32d`) (`k6`, 30s):** Outbox drain dropped from **`69.90s` → `0.56s` (`124.8×` faster)** with **`0` extra outbox rows** (vs. `1,552` on `e66bf1a`), delivering **`3,367 / 3,367` unique events** with **`0` duplicates** (`144.64s` full drain vs. `149.72s`).
+- **Sustained Mixed-Receiver Resilience (`k6`, 3m):** `7,201 / 7,201` accepted (`healthy` ingress `p95 = 36.84 ms`, `0.00%` failures), delivering `/fast` (`3,600 / 3,600`), `/slow` (`1,621 / 1,621`), and chunked `/trickle` (`360 / 360`) with `0` duplicates and `49.61 MiB` heap while `/flaky` tripped `4,827` zero-DB-write circuit-open visibility reschedules.
+- **Horizontal Scaling (1 vs. 2 Instances):** Two instances (`:8080` and `:8082`) balanced **`775` / `725`** (`1,500 / 1,500` unique, `0` missing, `0` duplicates, `24.42s` drain vs. `26.89s` single), enforced a shared **`10 req/s` Redis limit** (`12` delivered in `1.1s`), and propagated a Redis Pub/Sub endpoint disable (`409 Conflict`) in **`250 ms`**.
+- **Microbenchmarks (32 virtual threads):** `HashedTimingWheel` **`3.15×`** faster than `ScheduledThreadPoolExecutor` (`93.2×` lower p99), `SieveCache` **`1.34×`** faster than synchronized `LinkedHashMap` LRU, and CAS GCRA `0.96×` vs. per-bucket `synchronized` on 2 vCPUs.
 
 ![Grafana Dashboard](docs/images/grafana-dashboard.png)
 
-Full methodology and metrics are in [`BENCHMARKS.md`](./BENCHMARKS.md).
+Full methodology, caveats, and raw JSON links are in [`BENCHMARKS.md`](./BENCHMARKS.md).
 
 ---
 

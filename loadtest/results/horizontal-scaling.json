@@ -1,0 +1,143 @@
+{
+  "gitSha": "a1fc32d",
+  "timestamp": "2026-12-30T03:18:07.740075+00:00",
+  "singleInstance": {
+    "mode": "single",
+    "timestamp": "2026-12-30T03:15:52.830Z",
+    "throughput": {
+      "instances": 1,
+      "targetCount": 1500,
+      "receiverDelayMs": 30,
+      "accepted": 1500,
+      "non202": 0,
+      "ingestSeconds": 12.81,
+      "ingestRps": 117.11,
+      "ingressLatencyMs": {
+        "count": 1500,
+        "min": 67.59,
+        "avg": 212.54,
+        "p50": 203.29,
+        "p95": 344.57,
+        "p99": 467.02,
+        "max": 613.4
+      },
+      "outboxDrainAfterIngestSeconds": 0.43,
+      "fullDeliveryDrainAfterIngestSeconds": 26.89,
+      "totalWallSeconds": 39.7,
+      "effectiveDeliveryRps": 37.78,
+      "reconciliation": {
+        "accepted": 1500,
+        "delivered": 1500,
+        "missing": 0,
+        "duplicateDeliveries": 0,
+        "sampleMissing": []
+      },
+      "e2eLatencyMs": {
+        "count": 1500,
+        "min": 2623,
+        "avg": 16978.47,
+        "p50": 17158,
+        "p95": 24653,
+        "p99": 27186,
+        "max": 32338
+      },
+      "metrics": {
+        "instance_1": {
+          "deliverySuccess": 1500,
+          "deliveryFailure": 0,
+          "rateLimited": 0,
+          "circuitOpen": 0,
+          "dlq": 0,
+          "outboxPending": 0,
+          "outboxFailed": 0,
+          "redisFallback": 0
+        }
+      }
+    }
+  },
+  "dualInstance": {
+    "mode": "dual",
+    "timestamp": "2026-12-30T03:17:11.591Z",
+    "throughput": {
+      "instances": 2,
+      "targetCount": 1500,
+      "receiverDelayMs": 30,
+      "accepted": 1500,
+      "non202": 0,
+      "ingestSeconds": 22.96,
+      "ingestRps": 65.34,
+      "ingressLatencyMs": {
+        "count": 1500,
+        "min": 72.9,
+        "avg": 380.88,
+        "p50": 356.61,
+        "p95": 654.59,
+        "p99": 1179.01,
+        "max": 1607.61
+      },
+      "outboxDrainAfterIngestSeconds": 0.25,
+      "fullDeliveryDrainAfterIngestSeconds": 24.42,
+      "totalWallSeconds": 47.38,
+      "effectiveDeliveryRps": 31.66,
+      "reconciliation": {
+        "accepted": 1500,
+        "delivered": 1500,
+        "missing": 0,
+        "duplicateDeliveries": 0,
+        "sampleMissing": []
+      },
+      "e2eLatencyMs": {
+        "count": 1500,
+        "min": 1137,
+        "avg": 15704.59,
+        "p50": 16702,
+        "p95": 23970,
+        "p99": 26238,
+        "max": 30790
+      },
+      "metrics": {
+        "instance_1": {
+          "deliverySuccess": 775,
+          "deliveryFailure": 0,
+          "rateLimited": 0,
+          "circuitOpen": 0,
+          "dlq": 0,
+          "outboxPending": 0,
+          "outboxFailed": 0,
+          "redisFallback": 0
+        },
+        "instance_2": {
+          "deliverySuccess": 725,
+          "deliveryFailure": 0,
+          "rateLimited": 0,
+          "circuitOpen": 0,
+          "dlq": 0,
+          "outboxPending": 0,
+          "outboxFailed": 0,
+          "redisFallback": 0
+        }
+      }
+    },
+    "globalRedisRateLimit": {
+      "configuredLimitRps": 10,
+      "configuredBurst": 10,
+      "dispatchedAcrossBothInstances": 30,
+      "deliveredWithin1_1s": 12,
+      "reconciliation": {
+        "accepted": 30,
+        "delivered": 30,
+        "missing": 0,
+        "duplicateDeliveries": 0,
+        "sampleMissing": []
+      },
+      "fullDrainSeconds": 3.11
+    },
+    "pubSubKillSwitch": {
+      "endpointId": "57283117-e3d3-4025-9617-8a0132e4d8a4",
+      "warmDispatchOnInstance2Status": 202,
+      "disableOnInstance1Status": 200,
+      "dispatchOnInstance2After250msStatus": 409,
+      "passed": true
+    }
+  }
+}

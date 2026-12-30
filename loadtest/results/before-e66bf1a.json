@@ -1,0 +1,107 @@
+{
+  "label": "before-e66bf1a",
+  "gitSha": "e66bf1a",
+  "timestamp": "2026-12-30T02:59:14.702198+00:00",
+  "k6": {
+    "exitCode": 0,
+    "httpReqsCount": 3844,
+    "httpReqsRate": 126.8120429224902,
+    "acceptedCount": 3367,
+    "httpReqFailedRate": 0.12356919875130074,
+    "httpReqDuration": {
+      "min": 1.22366,
+      "med": 44.254061,
+      "max": 373.659656,
+      "p(90)": 115.98073560000002,
+      "p(95)": 147.18247995000002,
+      "avg": 55.68260466545276,
+      "thresholds": {
+        "p(99)<500": false,
+        "p(95)<200": false
+      }
+    },
+    "healthyDuration": null,
+    "healthyFailed": null,
+    "steadyFailed": {
+      "passes": 0,
+      "fails": 751,
+      "thresholds": {
+        "rate==0": false
+      },
+      "value": 0
+    },
+    "checks": {
+      "fails": 475,
+      "passes": 3367,
+      "value": 0.8763664757938574
+    }
+  },
+  "drain": {
+    "outboxDrainSeconds": 69.9,
+    "fullDeliveryDrainSeconds": 149.72,
+    "outboxTenantDefault": {
+      "sent": 751,
+      "failed": 0,
+      "pending": 0
+    },
+    "outboxTenantB": {
+      "sent": 4168,
+      "failed": 0,
+      "pending": 0
+    }
+  },
+  "receiver": {
+    "totalReceived": 3367,
+    "uniqueEventIds": 3367,
+    "duplicateDeliveries": 0,
+    "statusCounts": {
+      "200": 3367,
+      "429": 0,
+      "503": 0
+    },
+    "overallE2eLatencyMs": {
+      "count": 3367,
+      "min": 472,
+      "avg": 52920.82,
+      "p50": 46384,
+      "p95": 112603,
+      "p99": 142833,
+      "max": 167816
+    },
+    "byRoute": {
+      "/webhook": {
+        "received": 3367,
+        "uniqueDelivered": 3367,
+        "duplicates": 0,
+        "statusCounts": {
+          "200": 3367,
+          "429": 0,
+          "503": 0
+        },
+        "e2eLatencyMs": {
+          "count": 3367,
+          "min": 472,
+          "avg": 52920.82,
+          "p50": 46384,
+          "p95": 112603,
+          "p99": 142833,
+          "max": 167816
+        }
+      }
+    }
+  },
+  "prometheus": {
+    "deliverySuccess": 3367.0,
+    "deliveryFailure": 0.0,
+    "deliveryDlq": 0.0,
+    "deliveryRateLimited": 1552.0,
+    "deliveryCircuitOpen": 0.0,
+    "outboxPending": 0.0,
+    "outboxFailed": 0.0,
+    "redisFallback": null,
+    "e2eLatencyCount": null,
+    "e2eLatencySumSec": null,
+    "e2eLatencyMaxSec": null,
+    "jvmHeapUsedMiB": 50.69
+  }
+}
