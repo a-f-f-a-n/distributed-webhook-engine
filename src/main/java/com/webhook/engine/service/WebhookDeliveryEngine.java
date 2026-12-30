@@ -50,6 +50,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class WebhookDeliveryEngine implements AutoCloseable {
 
@@ -101,6 +102,9 @@ public class WebhookDeliveryEngine implements AutoCloseable {
     private static final long MAX_TICK_ELAPSED_MS = 1_500L;
     private static final long MAX_BUFFER_DWELL_MS = 5_000L;
     private static final int MAX_PER_ENDPOINT_BUFFERED = MAX_IN_FLIGHT_PER_ENDPOINT * 2;
+    private static final long MAX_RATE_PACING_HORIZON_MS = 20_000L;
+    private static final int RATE_PACING_CAP_JITTER_SECONDS = 4;
+    private static final long RECENT_RATE_LIMIT_WINDOW_MS = 5_000L;
 
     private record BufferedMessage(QueueMessage message, long receivedAtMillis) {}
 
@@ -123,6 +127,15 @@ public class WebhookDeliveryEngine implements AutoCloseable {
 
     private final SieveCache<String, CachedEndpoint> endpointCache =
             new SieveCache<>(MAX_ENDPOINT_CACHE_SIZE);
+    private final SieveCache<String, EndpointRateBackoff> rateBackoffs =
+            new SieveCache<>(MAX_ENDPOINT_CACHE_SIZE);
+
+    private static final class EndpointRateBackoff {
+        final AtomicLong pacingHorizonMillis = new AtomicLong(0L);
+        final AtomicLong nextDispatchMillis = new AtomicLong(0L);
+        volatile long lastRateLimitMillis = 0L;
+        volatile double lastEffectiveRate = 1.0;
+    }
 
     private static final class CachedEndpoint {
         final WebhookEndpoint endpoint;
@@ -392,23 +405,126 @@ public class WebhookDeliveryEngine implements AutoCloseable {
     }
 
     private void dispatchFairBatch(List<QueueMessage> fairBatch) {
+        boolean supportsReschedule = queue.supportsVisibilityReschedule();
+        long nowMs = clock.millis();
         for (QueueMessage msg : fairBatch) {
             String endpointId = msg.event().endpointId();
+            if (supportsReschedule && isLocalPaceBlocked(endpointId, nowMs)) {
+                if (bufferOrDefer(msg, rateBufferTarget(endpointId))) {
+                    continue;
+                }
+                rateLimitedCounter.increment();
+                enqueueVisibilityReschedule(msg.receiptHandle(), nextOverflowDelaySeconds(endpointId));
+                continue;
+            }
             if (inFlightSemaphore.tryAcquire()) {
                 if (endpointController.tryAcquireSlot(endpointId)) {
-                    submitAcquiredDelivery(msg, endpointId);
+                    if (!supportsReschedule || tryClaimLocalPaceSlot(endpointId, nowMs)) {
+                        submitAcquiredDelivery(msg, endpointId);
+                        continue;
+                    }
+                    endpointController.releaseSlot(endpointId);
+                    inFlightSemaphore.release();
+                    if (bufferOrDefer(msg, rateBufferTarget(endpointId))) {
+                        continue;
+                    }
+                    rateLimitedCounter.increment();
+                    enqueueVisibilityReschedule(msg.receiptHandle(), nextOverflowDelaySeconds(endpointId));
                     continue;
                 }
                 inFlightSemaphore.release();
             }
             deferredConcurrencyCounter.increment();
             if (!bufferOrDefer(msg)) {
-                enqueueVisibilityReschedule(msg.receiptHandle(), 2);
+                enqueueVisibilityReschedule(msg.receiptHandle(), nextOverflowDelaySeconds(endpointId));
             }
         }
     }
 
+    private boolean isRecentlyRateLimited(EndpointRateBackoff state, long nowMs) {
+        return state != null && (nowMs - state.lastRateLimitMillis) <= RECENT_RATE_LIMIT_WINDOW_MS;
+    }
+
+    private boolean isLocalPaceBlocked(String endpointId, long nowMs) {
+        EndpointRateBackoff state = rateBackoffs.get(endpointId);
+        return isRecentlyRateLimited(state, nowMs) && nowMs < state.nextDispatchMillis.get();
+    }
+
+    private boolean tryClaimLocalPaceSlot(String endpointId, long nowMs) {
+        EndpointRateBackoff state = rateBackoffs.get(endpointId);
+        if (!isRecentlyRateLimited(state, nowMs)) {
+            return true;
+        }
+        long intervalMs = Math.max(1L, Math.round(1000.0 / Math.max(1.0, state.lastEffectiveRate)));
+        while (true) {
+            long nextAllowed = state.nextDispatchMillis.get();
+            if (nowMs < nextAllowed) {
+                return false;
+            }
+            long updated = Math.max(nextAllowed, nowMs - intervalMs) + intervalMs;
+            if (state.nextDispatchMillis.compareAndSet(nextAllowed, updated)) {
+                return true;
+            }
+        }
+    }
+
+    private int rateBufferTarget(String endpointId) {
+        EndpointRateBackoff state = rateBackoffs.get(endpointId);
+        double rate = state != null ? state.lastEffectiveRate : MAX_PER_ENDPOINT_BUFFERED;
+        return Math.min(MAX_PER_ENDPOINT_BUFFERED, Math.max(2, (int) Math.ceil(rate)));
+    }
+
+    private int advancePacingDelaySeconds(EndpointRateBackoff state, long nowMs, double effectiveRate) {
+        long slotIntervalMs = Math.max(1L, Math.round(1000.0 / Math.max(1.0, effectiveRate)));
+        long maxHorizon = nowMs + MAX_RATE_PACING_HORIZON_MS;
+        long targetMs = state.pacingHorizonMillis.updateAndGet(prev -> {
+            long base = Math.max(prev, nowMs);
+            long next = base + slotIntervalMs;
+            return Math.min(next, maxHorizon);
+        });
+        long offsetMs = Math.max(1_000L, targetMs - nowMs);
+        int delaySeconds = (int) ((offsetMs + 999L) / 1_000L);
+        if (targetMs >= maxHorizon) {
+            delaySeconds += ThreadLocalRandom.current().nextInt(RATE_PACING_CAP_JITTER_SECONDS);
+        }
+        return delaySeconds;
+    }
+
+    private int nextOverflowDelaySeconds(String endpointId) {
+        long nowMs = clock.millis();
+        EndpointRateBackoff state = rateBackoffs.get(endpointId);
+        if (state == null) {
+            return 2;
+        }
+        if (!isRecentlyRateLimited(state, nowMs) && state.pacingHorizonMillis.get() <= nowMs) {
+            return 2;
+        }
+        return advancePacingDelaySeconds(state, nowMs, state.lastEffectiveRate);
+    }
+
+    private int onRateLimitRejected(String endpointId, double effectiveRate) {
+        long nowMs = clock.millis();
+        double rate = Math.max(1.0, effectiveRate);
+        EndpointRateBackoff state = rateBackoffs.getOrCreate(endpointId, EndpointRateBackoff::new);
+        state.lastEffectiveRate = rate;
+        state.lastRateLimitMillis = nowMs;
+        long intervalMs = Math.max(1L, Math.round(1000.0 / rate));
+        state.nextDispatchMillis.updateAndGet(prev -> Math.max(prev, nowMs + intervalMs));
+        return advancePacingDelaySeconds(state, nowMs, rate);
+    }
+
+    private void onRateLimitAcquired(String endpointId, double effectiveRate) {
+        EndpointRateBackoff state = rateBackoffs.get(endpointId);
+        if (state != null) {
+            state.lastEffectiveRate = Math.max(1.0, effectiveRate);
+        }
+    }
+
     private boolean bufferOrDefer(QueueMessage msg) {
+        return bufferOrDefer(msg, MAX_PER_ENDPOINT_BUFFERED);
+    }
+
+    private boolean bufferOrDefer(QueueMessage msg, int perEndpointCap) {
         String endpointId = msg.event().endpointId();
         long nowMs = System.currentTimeMillis();
         dispatchBufferLock.lock();
@@ -418,7 +534,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
             }
             java.util.Deque<BufferedMessage> deque =
                     localOverflowByEndpoint.computeIfAbsent(endpointId, k -> new java.util.ArrayDeque<>());
-            if (deque.size() >= MAX_PER_ENDPOINT_BUFFERED) {
+            if (deque.size() >= perEndpointCap) {
                 return false;
             }
             deque.addLast(new BufferedMessage(msg, nowMs));
@@ -454,7 +570,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         }
         if (expired != null && queue.supportsVisibilityReschedule()) {
             for (QueueMessage msg : expired) {
-                enqueueVisibilityReschedule(msg.receiptHandle(), 2);
+                enqueueVisibilityReschedule(msg.receiptHandle(), nextOverflowDelaySeconds(msg.event().endpointId()));
             }
         }
     }
@@ -464,6 +580,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         List<QueueMessage> circuitOpenDeferred = null;
         int openSeconds = (int) Math.max(1L, circuitBreaker.getOpenDuration().toSeconds());
         boolean supportsReschedule = queue.supportsVisibilityReschedule();
+        long nowMs = clock.millis();
 
         dispatchBufferLock.lock();
         try {
@@ -487,10 +604,18 @@ public class WebhookDeliveryEngine implements AutoCloseable {
                         localOverflowByEndpoint.remove(endpointId);
                         continue;
                     }
+                    if (supportsReschedule && isLocalPaceBlocked(endpointId, nowMs)) {
+                        continue;
+                    }
                     if (!inFlightSemaphore.tryAcquire()) {
                         break;
                     }
                     if (!endpointController.tryAcquireSlot(endpointId)) {
+                        inFlightSemaphore.release();
+                        continue;
+                    }
+                    if (supportsReschedule && !tryClaimLocalPaceSlot(endpointId, nowMs)) {
+                        endpointController.releaseSlot(endpointId);
                         inFlightSemaphore.release();
                         continue;
                     }
@@ -794,25 +919,26 @@ public class WebhookDeliveryEngine implements AutoCloseable {
                 double effectiveRate = endpointController.effectiveRate(endpoint.id(), endpoint.maxRequestsPerSecond());
                 if (!rateLimiter.tryAcquire(endpoint.id(), endpoint.burstCapacity(), effectiveRate)) {
                     rateLimitedCounter.increment();
-                    long delayMillis = 1000L + ThreadLocalRandom.current().nextLong(500);
-                    Duration delay = Duration.ofMillis(delayMillis);
-                    int sqsDelaySeconds = (int) Math.ceil(delayMillis / 1000.0);
+                    int sqsDelaySeconds = onRateLimitRejected(endpoint.id(), effectiveRate);
                     if (receiptHandle != null && rescheduleVisibilityForDelivery(receiptHandle, sqsDelaySeconds, batchVisibility)) {
                         return DeliveryResult.deferred("Rate limit exceeded");
                     }
+                    long delayMillis = 1000L + ThreadLocalRandom.current().nextLong(500);
+                    Duration delay = Duration.ofMillis(delayMillis);
                     WebhookEvent claimed = repository.tryClaimForDelivery(current, now, now.plus(deliveryLeaseDuration)).orElse(null);
                     if (claimed == null) {
                         log.debug("Event {} already claimed by another worker; leaving unacknowledged for recovery", current.eventId());
                         return DeliveryResult.deferred("Delivery already claimed");
                     }
                     WebhookEvent rescheduled = claimed.withRetry(claimed.attemptCount(), now.plus(delay), "Rate limit exceeded");
-                    if (!transitionWithOutbox(claimed, rescheduled, OutboxPort.Destination.MAIN, sqsDelaySeconds)) {
+                    if (!transitionWithOutbox(claimed, rescheduled, OutboxPort.Destination.MAIN, (int) Math.ceil(delayMillis / 1000.0))) {
                         log.warn("Stale delivery lease for event {} (version {}); skipping rate-limit reschedule",
                                 claimed.eventId(), claimed.version());
                         return DeliveryResult.expiredLease();
                     }
                     return DeliveryResult.retryScheduled(429, "Rate limit exceeded");
                 }
+                onRateLimitAcquired(endpoint.id(), effectiveRate);
 
                 WebhookEvent claimed = repository.tryClaimForDelivery(current, now, now.plus(deliveryLeaseDuration)).orElse(null);
                 if (claimed == null) {

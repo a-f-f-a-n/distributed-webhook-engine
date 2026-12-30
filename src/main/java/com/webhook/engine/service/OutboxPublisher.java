@@ -112,7 +112,7 @@ public class OutboxPublisher {
                     }
                     String batchId = Long.toString(entry.id());
                     validItems.add(new WebhookQueuePort.BatchEnqueueItem(
-                            batchId, event, entry.rawPayloadJson(), entry.destination(), entry.delaySeconds()));
+                            batchId, event, entry.rawPayloadJson(), entry.destination(), entry.delaySeconds(), entry.tenantId()));
                     entriesByBatchId.put(batchId, entry);
                 } catch (JsonProcessingException | IllegalArgumentException ex) {
                     if (outbox.markDead(entry.id(), entry.leaseToken())) {

@@ -918,4 +918,63 @@ class WebhookDeliveryEngineTest {
         assertTrue(visibilityHandles.size() >= 2);
         assertEquals(0.0, registry.get("webhook.delivery.buffer.size").gauge().value(), 1e-6);
     }
+
+    @Test
+    void scalesRateLimitVisibilityBackoffProportionallyAndDecaysAfterHorizon() {
+        java.util.List<Integer> delays = new java.util.ArrayList<>();
+        InMemoryWebhookQueueAdapter trackingQueue = new InMemoryWebhookQueueAdapter(clock) {
+            @Override
+            public boolean supportsVisibilityReschedule() {
+                return true;
+            }
+
+            @Override
+            public boolean rescheduleVisibility(String receiptHandle, int delaySeconds) {
+                delays.add(delaySeconds);
+                return true;
+            }
+        };
+        java.util.concurrent.atomic.AtomicBoolean allow = new java.util.concurrent.atomic.AtomicBoolean(false);
+        WebhookDeliveryEngine engine = engineBuilder(
+                repository, trackingQueue, (url, body, headers) -> new HttpResponse(200, "ok", null))
+                .rateLimiter((k, c, r) -> allow.get())
+                .build();
+
+        for (int i = 0; i < 20; i++) {
+            WebhookEvent evt = new WebhookEvent(
+                    "evt-rl-prop-" + i, "ep-1", "ping", "{}", Map.of(), 0,
+                    DeliveryStatus.PENDING, clock.instant(), null, null);
+            repository.saveEvent(evt);
+            assertFalse(engine.deliver(evt, "rh-" + i).shouldAcknowledge());
+        }
+        assertEquals(20, delays.size());
+        assertEquals(1, delays.getFirst());
+        assertTrue(delays.getLast() >= 4, "expected >= 4s delay after 20x 200ms slots, got " + delays.getLast());
+
+        // A single successful acquisition must not wipe the pacing horizon for already-rescheduled backlog
+        allow.set(true);
+        WebhookEvent okEvt = new WebhookEvent(
+                "evt-rl-ok", "ep-1", "ping", "{}", Map.of(), 0,
+                DeliveryStatus.PENDING, clock.instant(), null, null);
+        repository.saveEvent(okEvt);
+        assertTrue(engine.deliver(okEvt, "rh-ok").delivered());
+
+        allow.set(false);
+        WebhookEvent stillPaced = new WebhookEvent(
+                "evt-rl-still-paced", "ep-1", "ping", "{}", Map.of(), 0,
+                DeliveryStatus.PENDING, clock.instant(), null, null);
+        repository.saveEvent(stillPaced);
+        engine.deliver(stillPaced, "rh-still-paced");
+        assertTrue(delays.getLast() >= 4, "expected pacing horizon preserved, got " + delays.getLast());
+
+        // Advancing past the horizon decays delay back to baseline (1s)
+        clock.advance(Duration.ofSeconds(10));
+        WebhookEvent afterDecay = new WebhookEvent(
+                "evt-rl-after-decay", "ep-1", "ping", "{}", Map.of(), 0,
+                DeliveryStatus.PENDING, clock.instant(), null, null);
+        repository.saveEvent(afterDecay);
+        engine.deliver(afterDecay, "rh-after-decay");
+        assertEquals(1, delays.getLast());
+        engine.close();
+    }
 }

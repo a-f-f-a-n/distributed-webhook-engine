@@ -159,8 +159,9 @@ public class SqsWebhookQueueAdapter implements WebhookQueuePort {
                 if (allowDelay && item.delaySeconds() > 0) {
                     entryBuilder.delaySeconds(Math.min(MAX_SQS_DELAY_SECONDS, item.delaySeconds()));
                 }
-                if (shouldSetMessageGroupId(targetQueueUrl, item.event())) {
-                    entryBuilder.messageGroupId(item.event().endpointId());
+                String groupId = resolveMessageGroupId(targetQueueUrl, item.event(), item.tenantId());
+                if (groupId != null) {
+                    entryBuilder.messageGroupId(groupId);
                 }
                 prepared.add(new PreparedEntry(item, entryBuilder.build(), utf8Bytes));
             } catch (RuntimeException ex) {
@@ -431,18 +432,24 @@ public class SqsWebhookQueueAdapter implements WebhookQueuePort {
         if (delaySeconds > 0) {
             builder.delaySeconds(delaySeconds);
         }
-        if (shouldSetMessageGroupId(targetQueueUrl, event)) {
-            builder.messageGroupId(event.endpointId());
+        String groupId = resolveMessageGroupId(targetQueueUrl, event, null);
+        if (groupId != null) {
+            builder.messageGroupId(groupId);
         }
         sqsClient.sendMessage(builder.build());
     }
 
-    private boolean shouldSetMessageGroupId(String targetQueueUrl, WebhookEvent event) {
-        return fairQueueEnabled
-                && queueUrl.equals(targetQueueUrl)
-                && event != null
-                && event.endpointId() != null
-                && !event.endpointId().isBlank();
+    private String resolveMessageGroupId(String targetQueueUrl, WebhookEvent event, String tenantId) {
+        if (!fairQueueEnabled || !queueUrl.equals(targetQueueUrl)) {
+            return null;
+        }
+        if (tenantId != null && !tenantId.isBlank()) {
+            return tenantId;
+        }
+        if (event != null && event.endpointId() != null && !event.endpointId().isBlank()) {
+            return event.endpointId();
+        }
+        return null;
     }
 
     private String serialize(WebhookEvent event) {

@@ -424,20 +424,22 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
 
         return jdbc.query("""
                 WITH claimed AS (
-                    SELECT id
-                    FROM webhook_outbox
-                    WHERE status = 'PENDING'
-                      AND available_at <= ?
-                      AND (locked_until IS NULL OR locked_until <= ?)
-                    ORDER BY id ASC
+                    SELECT o.id, ep.tenant_id
+                    FROM webhook_outbox o
+                    LEFT JOIN webhook_events e ON e.event_id = o.event_id
+                    LEFT JOIN webhook_endpoints ep ON ep.id = e.endpoint_id
+                    WHERE o.status = 'PENDING'
+                      AND o.available_at <= ?
+                      AND (o.locked_until IS NULL OR o.locked_until <= ?)
+                    ORDER BY o.id ASC
                     LIMIT ?
-                    FOR UPDATE SKIP LOCKED
+                    FOR UPDATE OF o SKIP LOCKED
                 )
                 UPDATE webhook_outbox o
                 SET locked_until = ?, lease_token = ?
                 FROM claimed
                 WHERE o.id = claimed.id
-                RETURNING o.id, o.event_id, o.destination, o.delay_seconds, o.payload_json, o.attempts, o.lease_token
+                RETURNING o.id, o.event_id, o.destination, o.delay_seconds, o.payload_json, o.attempts, o.lease_token, claimed.tenant_id
                 """,
                 (rs, rowNum) -> new OutboxEntry(
                         rs.getLong("id"),
@@ -447,7 +449,8 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
                         null,
                         rs.getString("payload_json"),
                         rs.getInt("attempts"),
-                        rs.getString("lease_token")
+                        rs.getString("lease_token"),
+                        rs.getString("tenant_id")
                 ),
                 nowTs, nowTs, limit, leaseTs, leaseToken
         );

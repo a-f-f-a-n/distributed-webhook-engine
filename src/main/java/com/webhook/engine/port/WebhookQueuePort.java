@@ -18,7 +18,16 @@ public interface WebhookQueuePort {
             WebhookEvent event,
             String rawJson,
             OutboxPort.Destination destination,
-            int delaySeconds) {
+            int delaySeconds,
+            String tenantId) {
+        public BatchEnqueueItem(
+                String batchId,
+                WebhookEvent event,
+                String rawJson,
+                OutboxPort.Destination destination,
+                int delaySeconds) {
+            this(batchId, event, rawJson, destination, delaySeconds, null);
+        }
     }
 
     record BatchEnqueueResult(

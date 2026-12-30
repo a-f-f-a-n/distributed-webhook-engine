@@ -21,8 +21,21 @@ public interface OutboxPort {
             WebhookEvent event,
             String rawPayloadJson,
             int attempts,
-            String leaseToken
+            String leaseToken,
+            String tenantId
     ) {
+        public OutboxEntry(
+                long id,
+                String eventId,
+                Destination destination,
+                int delaySeconds,
+                WebhookEvent event,
+                String rawPayloadJson,
+                int attempts,
+                String leaseToken) {
+            this(id, eventId, destination, delaySeconds, event, rawPayloadJson, attempts, leaseToken, null);
+        }
+
         public OutboxEntry(
                 long id,
                 String eventId,
@@ -31,7 +44,7 @@ public interface OutboxPort {
                 WebhookEvent event,
                 int attempts,
                 String leaseToken) {
-            this(id, eventId, destination, delaySeconds, event, null, attempts, leaseToken);
+            this(id, eventId, destination, delaySeconds, event, null, attempts, leaseToken, null);
         }
     }
 

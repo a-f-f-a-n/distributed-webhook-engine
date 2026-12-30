@@ -374,12 +374,15 @@ class SqsWebhookQueueAdapterTest {
                 new com.webhook.engine.port.WebhookQueuePort.BatchEnqueueItem(
                         "main-1", event, "{}", com.webhook.engine.port.OutboxPort.Destination.MAIN, 0),
                 new com.webhook.engine.port.WebhookQueuePort.BatchEnqueueItem(
-                        "dlq-1", event, "{}", com.webhook.engine.port.OutboxPort.Destination.DLQ, 0)
+                        "main-tenant", event, "{}", com.webhook.engine.port.OutboxPort.Destination.MAIN, 0, "tenant-42"),
+                new com.webhook.engine.port.WebhookQueuePort.BatchEnqueueItem(
+                        "dlq-1", event, "{}", com.webhook.engine.port.OutboxPort.Destination.DLQ, 0, "tenant-42")
         ));
         ArgumentCaptor<software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest> batchCaptor =
                 ArgumentCaptor.forClass(software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest.class);
         verify(fairClient, org.mockito.Mockito.times(2)).sendMessageBatch(batchCaptor.capture());
-        assertEquals("ep-1", batchCaptor.getAllValues().get(0).entries().getFirst().messageGroupId());
+        assertEquals("ep-1", batchCaptor.getAllValues().get(0).entries().get(0).messageGroupId());
+        assertEquals("tenant-42", batchCaptor.getAllValues().get(0).entries().get(1).messageGroupId());
         org.junit.jupiter.api.Assertions.assertNull(batchCaptor.getAllValues().get(1).entries().getFirst().messageGroupId());
     }
 
