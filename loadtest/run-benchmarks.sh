@@ -5,6 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RESULTS_DIR="${ROOT_DIR}/loadtest/results"
 BEFORE_SHA="${BEFORE_SHA:-e66bf1a}"
 MIXED_DURATION="${MIXED_DURATION:-180s}"
+MAX_DRAIN_WAIT_MS="${MAX_DRAIN_WAIT_MS:-300000}"
 SCALE_COUNT="${SCALE_COUNT:-1500}"
 SKIP_BEFORE="${SKIP_BEFORE:-0}"
 RUN_MICRO="${RUN_MICRO:-1}"
@@ -176,9 +177,9 @@ run_k6_and_drain() {
   local drain_start
   drain_start="$(date +%s%3N)"
   local outbox_drain_ms=""
-  local last_unique=-1
-  local stable_since=""
-  local max_wait_ms=180000
+  local last_log_ms=0
+  local max_wait_ms="${MAX_DRAIN_WAIT_MS}"
+  local drain_status="INCOMPLETE_TIMEOUT"
   local expected
   expected="$(python3 - "${k6_summary}" <<'PY'
 import json, sys
@@ -191,62 +192,97 @@ for k in ("webhook_events_accepted", "webhook_events_accepted_healthy", "webhook
 print(total)
 PY
 )"
-  echo "[bench] ${label}: waiting for drain of ${expected} accepted events..."
+  echo "[bench] ${label}: waiting for terminal-state drain of ${expected} accepted events (max ${max_wait_ms}ms)..."
   while true; do
     local now_ms
     now_ms="$(date +%s%3N)"
     local elapsed_ms=$((now_ms - drain_start))
     if (( elapsed_ms > max_wait_ms )); then
-      echo "[bench] ${label}: reached max drain wait (${max_wait_ms}ms)"
+      echo "[bench] ${label}: reached max drain wait (${max_wait_ms}ms); marking drainStatus=INCOMPLETE_TIMEOUT"
       break
     fi
 
-    local p1 p2 uniq
+    local p1 p2 uniq db_counts
     p1="$(curl -sf http://127.0.0.1:8080/api/v1/outbox/stats -H "X-Api-Key: dev-api-key" | python3 -c 'import sys,json; print(json.load(sys.stdin)["pending"])')"
     p2="$(curl -sf http://127.0.0.1:8080/api/v1/outbox/stats -H "X-Api-Key: tenant-b-key" | python3 -c 'import sys,json; print(json.load(sys.stdin)["pending"])')"
     uniq="$(curl -sf http://127.0.0.1:9999/stats | python3 -c 'import sys,json; print(json.load(sys.stdin)["uniqueEventIds"])')"
+    db_counts="$(timeout 10 docker exec webhook-postgres psql -U webhook -d webhook_engine -At -F '|' \
+      -c "SELECT status, COUNT(*) FROM webhook_events GROUP BY status;" 2>/dev/null || true)"
     local total_pending=$((p1 + p2))
+
+    local delivered=0 dead_letter=0 pending_ev=0 retry_ev=0
+    while IFS='|' read -r st cnt; do
+      [[ -z "${st}" ]] && continue
+      case "${st}" in
+        DELIVERED) delivered="${cnt}" ;;
+        DEAD_LETTER) dead_letter="${cnt}" ;;
+        PENDING) pending_ev="${cnt}" ;;
+        RETRY_SCHEDULED) retry_ev="${cnt}" ;;
+      esac
+    done <<< "${db_counts}"
+    local non_terminal=$((pending_ev + retry_ev))
 
     if [[ -z "${outbox_drain_ms}" ]] && (( total_pending == 0 )); then
       outbox_drain_ms="${elapsed_ms}"
     fi
-    if (( total_pending == 0 && uniq >= expected )); then
+    if (( total_pending == 0 && non_terminal == 0 && (delivered + dead_letter) >= expected && uniq >= delivered )); then
+      drain_status="COMPLETE"
       break
     fi
-    if (( uniq == last_unique )); then
-      if [[ -z "${stable_since}" ]]; then
-        stable_since="${now_ms}"
-      elif (( total_pending == 0 && (now_ms - stable_since) >= 10000 )); then
-        break
-      fi
-    else
-      last_unique="${uniq}"
-      stable_since=""
+    if (( elapsed_ms - last_log_ms >= 15000 )); then
+      local elapsed_s=$((elapsed_ms / 1000))
+      echo "[bench] ${label}: drain ${elapsed_s}s — delivered=${delivered}, dlq=${dead_letter}, nonTerminal=${non_terminal}, outboxPending=${total_pending}"
+      last_log_ms="${elapsed_ms}"
     fi
-    sleep 0.5
+    sleep 1
   done
 
-  local full_drain_ms=$(( $(date +%s%3N) - drain_start ))
-  [[ -z "${outbox_drain_ms}" ]] && outbox_drain_ms="${full_drain_ms}"
+  local drain_elapsed_ms=$(( $(date +%s%3N) - drain_start ))
 
   curl -sf http://127.0.0.1:9999/stats >"${TMP_DIR}/${label}-receiver.json"
   curl -sf http://127.0.0.1:8080/api/v1/outbox/stats -H "X-Api-Key: dev-api-key" >"${TMP_DIR}/${label}-outbox-default.json"
   curl -sf http://127.0.0.1:8080/api/v1/outbox/stats -H "X-Api-Key: tenant-b-key" >"${TMP_DIR}/${label}-outbox-b.json"
   curl -sf http://127.0.0.1:8081/actuator/prometheus >"${TMP_DIR}/${label}-prom.txt"
+  timeout 10 docker exec webhook-postgres psql -U webhook -d webhook_engine -At -F '|' \
+    -c "SELECT status, COUNT(*) FROM webhook_events GROUP BY status;" \
+    >"${TMP_DIR}/${label}-db.txt" 2>/dev/null || : >"${TMP_DIR}/${label}-db.txt"
+  timeout 10 docker exec webhook-localstack awslocal sqs get-queue-attributes \
+    --queue-url http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/webhooks-queue \
+    --attribute-names ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible ApproximateNumberOfMessagesDelayed \
+    >"${TMP_DIR}/${label}-sqs.json" 2>/dev/null || echo '{}' >"${TMP_DIR}/${label}-sqs.json"
 
-  python3 - "${git_sha}" "${label}" "${outbox_drain_ms}" "${full_drain_ms}" "${expected}" "${k6_exit}" \
+  python3 - "${git_sha}" "${label}" "${outbox_drain_ms}" "${drain_elapsed_ms}" "${drain_status}" "${expected}" "${k6_exit}" \
     "${k6_summary}" "${TMP_DIR}/${label}-receiver.json" \
     "${TMP_DIR}/${label}-outbox-default.json" "${TMP_DIR}/${label}-outbox-b.json" \
-    "${TMP_DIR}/${label}-prom.txt" "${out_file}" <<'PY'
+    "${TMP_DIR}/${label}-prom.txt" "${TMP_DIR}/${label}-db.txt" "${TMP_DIR}/${label}-sqs.json" "${out_file}" <<'PY'
 import json, re, sys, datetime
 
-git_sha, label, ob_ms, full_ms, expected, k6_exit = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6])
-k6 = json.load(open(sys.argv[7]))
-recv = json.load(open(sys.argv[8]))
-ob_def = json.load(open(sys.argv[9]))
-ob_b = json.load(open(sys.argv[10]))
-prom_text = open(sys.argv[11]).read()
-out_path = sys.argv[12]
+git_sha, label, ob_ms_raw, drain_elapsed_ms, drain_status, expected, k6_exit = (
+    sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5], int(sys.argv[6]), int(sys.argv[7])
+)
+k6 = json.load(open(sys.argv[8]))
+recv = json.load(open(sys.argv[9]))
+ob_def = json.load(open(sys.argv[10]))
+ob_b = json.load(open(sys.argv[11]))
+prom_text = open(sys.argv[12]).read()
+db_text = open(sys.argv[13]).read()
+sqs_raw = json.load(open(sys.argv[14]))
+out_path = sys.argv[15]
+
+db_counts = {"DELIVERED": 0, "DEAD_LETTER": 0, "PENDING": 0, "RETRY_SCHEDULED": 0}
+for line in db_text.splitlines():
+    line = line.strip()
+    if not line or "|" not in line:
+        continue
+    st, cnt = line.split("|", 1)
+    db_counts[st] = int(cnt)
+
+sqs_attrs = sqs_raw.get("Attributes", {}) if isinstance(sqs_raw, dict) else {}
+sqs_depth = {
+    "visible": int(sqs_attrs.get("ApproximateNumberOfMessages", 0)),
+    "inFlight": int(sqs_attrs.get("ApproximateNumberOfMessagesNotVisible", 0)),
+    "delayed": int(sqs_attrs.get("ApproximateNumberOfMessagesDelayed", 0)),
+}
 
 def pick(pattern):
     m = re.search(pattern, prom_text, re.M)
@@ -260,6 +296,9 @@ heap_bytes = sum(
     float(m.group(1))
     for m in re.finditer(r'^jvm_memory_used_bytes\{[^}]*area="heap"[^}]*\}\s+([0-9.eE+-]+)$', prom_text, re.M)
 )
+
+drain_elapsed_sec = round(drain_elapsed_ms / 1000.0, 2)
+outbox_drain_sec = round(int(ob_ms_raw) / 1000.0, 2) if ob_ms_raw else None
 
 result = {
     "label": label,
@@ -278,8 +317,12 @@ result = {
         "checks": metrics.get("checks"),
     },
     "drain": {
-        "outboxDrainSeconds": round(ob_ms / 1000.0, 2),
-        "fullDeliveryDrainSeconds": round(full_ms / 1000.0, 2),
+        "drainStatus": drain_status,
+        "outboxDrainSeconds": outbox_drain_sec,
+        "drainElapsedSeconds": drain_elapsed_sec,
+        "fullDeliveryDrainSeconds": drain_elapsed_sec if drain_status == "COMPLETE" else None,
+        "dbStatusCounts": db_counts,
+        "sqsQueueDepth": sqs_depth,
         "outboxTenantDefault": ob_def,
         "outboxTenantB": ob_b,
     },

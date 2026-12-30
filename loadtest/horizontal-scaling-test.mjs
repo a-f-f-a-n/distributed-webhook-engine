@@ -79,8 +79,6 @@ async function registerEndpoint(baseUrl, targetUrl, maxRequestsPerSecond, burstC
 async function waitForDrain(expectedUnique, outboxUrl, timeoutMs = 180_000) {
   const startMs = Date.now();
   let outboxDrainedMs = null;
-  let lastUnique = -1;
-  let stableSinceMs = null;
 
   while (Date.now() - startMs < timeoutMs) {
     const [outboxRes, statsRes] = await Promise.all([
@@ -94,38 +92,28 @@ async function waitForDrain(expectedUnique, outboxUrl, timeoutMs = 180_000) {
       outboxDrainedMs = Date.now() - startMs;
     }
     if (pending === 0 && unique >= expectedUnique) {
+      const elapsedSec = Math.round((Date.now() - startMs) / 10) / 100;
       return {
+        drainStatus: 'COMPLETE',
         outboxDrainSeconds: Math.round((outboxDrainedMs ?? (Date.now() - startMs)) / 10) / 100,
-        fullDeliveryDrainSeconds: Math.round((Date.now() - startMs) / 10) / 100,
+        drainElapsedSeconds: elapsedSec,
+        fullDeliveryDrainSeconds: elapsedSec,
         stats: statsRes.json,
         outbox: outboxRes.json,
       };
     }
-    if (unique === lastUnique) {
-      if (stableSinceMs === null) stableSinceMs = Date.now();
-      if (pending === 0 && Date.now() - stableSinceMs > 10_000) {
-        return {
-          outboxDrainSeconds: Math.round((outboxDrainedMs ?? (Date.now() - startMs)) / 10) / 100,
-          fullDeliveryDrainSeconds: Math.round((Date.now() - startMs) / 10) / 100,
-          stats: statsRes.json,
-          outbox: outboxRes.json,
-          timedOutWaitingForFullDelivery: true,
-        };
-      }
-    } else {
-      lastUnique = unique;
-      stableSinceMs = null;
-    }
-    await sleep(250);
+    await sleep(500);
   }
   const statsRes = await fetchJson(`${receiver}/stats`);
   const outboxRes = await fetchJson(outboxUrl, { headers: { 'X-Api-Key': API_KEY } });
+  const elapsedSec = Math.round((Date.now() - startMs) / 10) / 100;
   return {
+    drainStatus: 'INCOMPLETE_TIMEOUT',
     outboxDrainSeconds: outboxDrainedMs !== null ? Math.round(outboxDrainedMs / 10) / 100 : null,
-    fullDeliveryDrainSeconds: Math.round((Date.now() - startMs) / 10) / 100,
+    drainElapsedSeconds: elapsedSec,
+    fullDeliveryDrainSeconds: null,
     stats: statsRes.json,
     outbox: outboxRes.json,
-    timedOutWaitingForFullDelivery: true,
   };
 }
 
@@ -173,7 +161,7 @@ async function runThroughputTest() {
   const ingestElapsedSec = (Date.now() - t0) / 1000;
 
   const drain = await waitForDrain(acceptedIds.length, `${urls[0]}/api/v1/outbox/stats`, 180_000);
-  const totalElapsedSec = ingestElapsedSec + drain.fullDeliveryDrainSeconds;
+  const totalElapsedSec = ingestElapsedSec + drain.drainElapsedSeconds;
   const reconcile = await fetchJson(`${receiver}/reconcile`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -209,7 +197,9 @@ async function runThroughputTest() {
     ingestSeconds: Math.round(ingestElapsedSec * 100) / 100,
     ingestRps: Math.round((acceptedIds.length / ingestElapsedSec) * 100) / 100,
     ingressLatencyMs: summarizeMs(ingressLatencies),
+    drainStatus: drain.drainStatus,
     outboxDrainAfterIngestSeconds: drain.outboxDrainSeconds,
+    drainElapsedAfterIngestSeconds: drain.drainElapsedSeconds,
     fullDeliveryDrainAfterIngestSeconds: drain.fullDeliveryDrainSeconds,
     totalWallSeconds: Math.round(totalElapsedSec * 100) / 100,
     effectiveDeliveryRps: Math.round(((reconcile.json?.delivered ?? 0) / totalElapsedSec) * 100) / 100,
@@ -275,6 +265,8 @@ async function runGlobalRateLimitTest() {
     dispatchedAcrossBothInstances: acceptedIds.length,
     deliveredWithin1_1s: deliveredIn1_1s,
     reconciliation: reconcile.json,
+    drainStatus: drain.drainStatus,
+    drainElapsedSeconds: drain.drainElapsedSeconds,
     fullDrainSeconds: drain.fullDeliveryDrainSeconds,
   };
 }
