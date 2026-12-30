@@ -1,35 +1,35 @@
 {
   "label": "mixed-receiver",
-  "gitSha": "a1fc32d",
-  "timestamp": "2026-12-30T03:15:12.437974+00:00",
+  "gitSha": "929adef",
+  "timestamp": "2026-12-30T04:38:18.631547+00:00",
   "k6": {
     "exitCode": 0,
-    "httpReqsCount": 7205,
-    "httpReqsRate": 39.96630207486921,
-    "acceptedCount": 7201,
+    "httpReqsCount": 7206,
+    "httpReqsRate": 39.97438871647396,
+    "acceptedCount": 7202,
     "httpReqFailedRate": 0,
     "httpReqDuration": {
-      "p(90)": 28.75753820000001,
-      "p(95)": 36.67746319999997,
-      "avg": 15.999724629146423,
-      "min": 4.423736,
-      "med": 12.342533,
-      "max": 215.604657
+      "p(95)": 45.82381875,
+      "avg": 19.85159521620868,
+      "min": 5.76076,
+      "med": 14.822162500000001,
+      "max": 333.632029,
+      "p(90)": 34.8308765
     },
     "healthyDuration": {
-      "p(90)": 28.9372631,
-      "p(95)": 36.83693755,
-      "avg": 16.224685599444424,
-      "min": 5.624494,
-      "med": 12.543235,
-      "max": 137.742934,
+      "avg": 19.83582150236044,
+      "min": 5.84045,
+      "med": 14.866299,
+      "max": 333.632029,
+      "p(90)": 34.460102,
+      "p(95)": 45.205368,
       "thresholds": {
         "p(95)<200": false
       }
     },
     "healthyFailed": {
       "passes": 0,
-      "fails": 3600,
+      "fails": 3601,
       "thresholds": {
         "rate==0": false
       },
@@ -37,134 +37,147 @@
     },
     "steadyFailed": null,
     "checks": {
-      "passes": 7201,
+      "passes": 7202,
       "fails": 0,
       "value": 1
     }
   },
   "drain": {
-    "outboxDrainSeconds": 0.49,
-    "fullDeliveryDrainSeconds": 18.49,
+    "drainStatus": "INCOMPLETE_TIMEOUT",
+    "outboxDrainSeconds": 0.57,
+    "drainElapsedSeconds": 302.63,
+    "fullDeliveryDrainSeconds": null,
+    "dbStatusCounts": {
+      "DELIVERED": 6849,
+      "DEAD_LETTER": 0,
+      "PENDING": 200,
+      "RETRY_SCHEDULED": 153
+    },
+    "sqsQueueDepth": {
+      "visible": 0,
+      "inFlight": 511,
+      "delayed": 0
+    },
     "outboxTenantDefault": {
       "pending": 0,
-      "sent": 3600,
-      "failed": 0
+      "failed": 0,
+      "sent": 3601
     },
     "outboxTenantB": {
       "pending": 0,
-      "sent": 3664,
-      "failed": 0
+      "failed": 0,
+      "sent": 4416
     }
   },
   "receiver": {
-    "totalReceived": 5775,
-    "uniqueEventIds": 5712,
+    "totalReceived": 7367,
+    "uniqueEventIds": 6849,
     "duplicateDeliveries": 0,
     "statusCounts": {
-      "200": 5712,
-      "429": 24,
-      "503": 39
+      "200": 6849,
+      "429": 177,
+      "503": 341
     },
     "overallE2eLatencyMs": {
-      "count": 5712,
-      "min": 47,
-      "avg": 5997.7,
-      "p50": 2564,
-      "p95": 21985,
-      "p99": 24705,
-      "max": 91987
+      "count": 6849,
+      "min": 36,
+      "avg": 38078.52,
+      "p50": 2126,
+      "p95": 265985,
+      "p99": 361393,
+      "max": 448377
     },
     "byRoute": {
       "/fast": {
-        "received": 3600,
-        "uniqueDelivered": 3600,
+        "received": 3601,
+        "uniqueDelivered": 3601,
         "duplicates": 0,
         "statusCounts": {
-          "200": 3600,
+          "200": 3601,
           "429": 0,
           "503": 0
         },
         "e2eLatencyMs": {
-          "count": 3600,
-          "min": 47,
-          "avg": 5572.48,
-          "p50": 2220,
-          "p95": 21551,
-          "p99": 24212,
-          "max": 27602
+          "count": 3601,
+          "min": 36,
+          "avg": 9419.61,
+          "p50": 417,
+          "p95": 32012,
+          "p99": 33189,
+          "max": 33524
         }
       },
       "/slow": {
-        "received": 1621,
-        "uniqueDelivered": 1621,
+        "received": 1622,
+        "uniqueDelivered": 1622,
         "duplicates": 0,
         "statusCounts": {
-          "200": 1621,
+          "200": 1622,
           "429": 0,
           "503": 0
         },
         "e2eLatencyMs": {
-          "count": 1621,
-          "min": 72,
-          "avg": 6249.03,
-          "p50": 3035,
-          "p95": 22108,
-          "p99": 24522,
-          "max": 27073
+          "count": 1622,
+          "min": 60,
+          "avg": 9510.14,
+          "p50": 1624,
+          "p95": 32820,
+          "p99": 33530,
+          "max": 36493
         }
       },
       "/flaky": {
-        "received": 194,
-        "uniqueDelivered": 131,
+        "received": 1785,
+        "uniqueDelivered": 1267,
         "duplicates": 0,
         "statusCounts": {
-          "200": 131,
-          "429": 24,
-          "503": 39
+          "200": 1267,
+          "429": 177,
+          "503": 341
         },
         "e2eLatencyMs": {
-          "count": 131,
-          "min": 111,
-          "avg": 16439.31,
-          "p50": 476,
-          "p95": 79905,
-          "p99": 89604,
-          "max": 91987
+          "count": 1267,
+          "min": 96,
+          "avg": 164120.17,
+          "p50": 139651,
+          "p95": 366458,
+          "p99": 417068,
+          "max": 448377
         }
       },
       "/trickle": {
-        "received": 360,
-        "uniqueDelivered": 360,
+        "received": 359,
+        "uniqueDelivered": 359,
         "duplicates": 0,
         "statusCounts": {
-          "200": 360,
+          "200": 359,
           "429": 0,
           "503": 0
         },
         "e2eLatencyMs": {
-          "count": 360,
-          "min": 85,
-          "avg": 5318.68,
-          "p50": 2856,
-          "p95": 22368,
-          "p99": 22865,
-          "max": 23006
+          "count": 359,
+          "min": 69,
+          "avg": 9788.47,
+          "p50": 414,
+          "p95": 32062,
+          "p99": 32604,
+          "max": 32764
         }
       }
     }
   },
   "prometheus": {
-    "deliverySuccess": 5712.0,
-    "deliveryFailure": 63.0,
+    "deliverySuccess": 6849.0,
+    "deliveryFailure": 518.0,
     "deliveryDlq": 0.0,
-    "deliveryRateLimited": 0.0,
-    "deliveryCircuitOpen": 4827.0,
+    "deliveryRateLimited": 1476.0,
+    "deliveryCircuitOpen": 9574.0,
     "outboxPending": 0.0,
     "outboxFailed": 0.0,
     "redisFallback": 0.0,
-    "e2eLatencyCount": 5712.0,
-    "e2eLatencySumSec": 35819.271174786,
-    "e2eLatencyMaxSec": 92.040477329,
-    "jvmHeapUsedMiB": 49.61
+    "e2eLatencyCount": 6849.0,
+    "e2eLatencySumSec": 262446.729330404,
+    "e2eLatencyMaxSec": 448.428229859,
+    "jvmHeapUsedMiB": 96.59
   }
 }

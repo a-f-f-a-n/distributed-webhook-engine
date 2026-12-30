@@ -14,7 +14,7 @@ All numbers below were measured directly by [`loadtest/run-benchmarks.sh`](loadt
 | Rate Limit & Pub/Sub | Redis `7` (`redis:7-alpine`, single-key GCRA Lua + Pub/Sub invalidation) |
 | Load Generators | `grafana/k6` (`docker run --rm --network host`) + Node.js 22 (`horizontal-scaling-test.mjs`) |
 | Before Commit SHA | `e66bf1a` (`loadtest/results/before-e66bf1a.json`) |
-| After Commit SHA | `a1fc32d` (`loadtest/results/after-head.json`, `mixed-receiver.json`, `horizontal-scaling.json`, `microbenchmarks.json`) |
+| After Commit SHA | `a1fc32d` (`after-head.json`, `horizontal-scaling.json`, `microbenchmarks.json`) · `929adef` (`mixed-receiver.json`) |
 
 ---
 
@@ -42,22 +42,29 @@ Both revisions ran the exact same [`loadtest/webhook-load-test.js`](loadtest/web
 
 ## 2. Sustained Mixed-Receiver Resilience (`3m` Steady State)
 
-Measured with [`loadtest/mixed-receiver-load-test.js`](loadtest/mixed-receiver-load-test.js) (`DURATION=180s`, `a1fc32d`):
+Measured with [`loadtest/mixed-receiver-load-test.js`](loadtest/mixed-receiver-load-test.js) (`DURATION=180s`, `MAX_DRAIN_WAIT_MS=300000`, `929adef`) using direct PostgreSQL terminal-state polling:
 - **`healthy_tenant`**: `20 req/s` → `/fast?delayMs=40` (`60 req/s` limit, `120` burst)
 - **`degraded_tenant`**: `20 req/s` split across `/slow?delayMs=800` (45%), `/flaky?delayMs=50&fail503Rate=0.20&rate429Rate=0.10` (45%), and `/trickle?chunks=10&intervalMs=200` (10%, chunked `2xx`)
 
-**Ingress & Drain:** `7,201 / 7,201` accepted (`100.00%` checks passed), `healthy_tenant` `0.00%` failures (`0 / 3,600`), `healthy_tenant` ingress `avg = 16.22 ms`, `p50 = 12.54 ms`, `p95 = 36.84 ms`, `max = 137.74 ms`. Outbox drained in `0.49 s` (`tenant-default`: `3,600 sent`, `tenant-b`: `3,664 sent` = `3,601` initial + `63` real HTTP retries). JVM heap after drain: **`49.61 MiB`**.
+**Ingress:** `7,202 / 7,202` accepted (`100.00%` checks passed), `healthy_tenant` `0.00%` failures (`0 / 3,601`), `healthy_tenant` ingress `avg = 19.84 ms`, `p50 = 14.87 ms`, `p95 = 45.21 ms`, `max = 333.63 ms`.
+
+**Drain Status — `INCOMPLETE_TIMEOUT` (not a full delivery drain):**
+- `outboxDrainSeconds = 0.57 s` (`tenant-default`: `3,601 sent`, `tenant-b`: `4,416 sent` = `3,601` initial + `518` real HTTP retries + `297` additional outbox rows — e.g. `EventReconciler` re-enqueues after the `300 s` stale cutoff and/or reschedule fallbacks, not split in JSON; `0 pending`, `0 failed`).
+- `drainElapsedSeconds = 302.63 s`, **`fullDeliveryDrainSeconds = null`** (stopped at the `300 s` hard deadline while `/flaky` kept cycling through `30 s` circuit-breaker cooldowns).
+- **PostgreSQL `webhook_events` snapshot:** `DELIVERED = 6,849`, `DEAD_LETTER = 0`, `PENDING = 200`, `RETRY_SCHEDULED = 153` (total **`7,202` — `0` lost events**).
+- **SQS `webhooks-queue` snapshot:** `visible = 0`, `inFlight = 511`, `delayed = 0`.
+- **JVM heap at capture:** `96.59 MiB`.
 
 | Route | Received | Unique Delivered (`200`) | `429` | `503` | Duplicates | E2E `p50` | E2E `p95` | E2E `p99` | E2E `max` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `/fast` (`40 ms`) | `3,600` | **`3,600`** | `0` | `0` | `0` | `2.22 s` | `21.55 s` | `24.21 s` | `27.60 s` |
-| `/slow` (`800 ms`) | `1,621` | **`1,621`** | `0` | `0` | `0` | `3.04 s` | `22.11 s` | `24.52 s` | `27.07 s` |
-| `/trickle` (chunked `2xx`) | `360` | **`360`** | `0` | `0` | `0` | `2.86 s` | `22.37 s` | `22.87 s` | `23.01 s` |
-| `/flaky` (`503`/`429`) | `194` | `131` | `24` | `39` | `0` | `0.48 s` | `79.91 s` | `89.60 s` | `91.99 s` |
+| `/fast` (`40 ms`) | `3,601` | **`3,601`** | `0` | `0` | `0` | **`417 ms`** | `32.01 s` | `33.19 s` | `33.52 s` |
+| `/slow` (`800 ms`) | `1,622` | **`1,622`** | `0` | `0` | `0` | `1.62 s` | `32.82 s` | `33.53 s` | `36.49 s` |
+| `/trickle` (chunked `2xx`) | `359` | **`359`** | `0` | `0` | `0` | **`414 ms`** | `32.06 s` | `32.60 s` | `32.76 s` |
+| `/flaky` (`503`/`429`) | `1,785` | `1,267` | `177` | `341` | `0` | `139.65 s` | `366.46 s` | `417.07 s` | `448.38 s` |
 
-**Prometheus counters at capture:** `deliverySuccess = 5,712`, `deliveryFailure = 63` (`24` × `429` + `39` × `503`), `deliveryDlq = 0`, `deliveryCircuitOpen = 4,827` (zero-DB-write `ChangeMessageVisibility` reschedules), `outboxPending = 0`, `outboxFailed = 0`, `redisFallback = 0`, `e2eLatencyCount = 5,712` (`max = 92.04 s`).
+**Prometheus counters at capture:** `deliverySuccess = 6,849`, `deliveryFailure = 518` (`177` × `429` + `341` × `503`), `deliveryDlq = 0`, `deliveryRateLimited = 1,476`, `deliveryCircuitOpen = 9,574` (zero-DB-write `ChangeMessageVisibility` reschedules), `outboxPending = 0`, `outboxFailed = 0`, `redisFallback = 0`, `e2eLatencyCount = 6,849` (`max = 448.43 s`).
 
-> **Key observation (single-queue head-of-line blocking):** The circuit breaker protected workers from `/flaky` with `0` extra outbox rows for the `4,827` blocked polls, and bounded `150 ms` chunked `2xx` drain aborts delivered all `360 / 360` `/trickle` webhooks cleanly. However, because all tenants share one SQS queue, the `1,489` `/flaky` events still waiting out circuit-open windows pushed `/fast` E2E `p95` up to `21.55 s` — confirming that strict delivery-latency isolation requires per-tenant or per-tier queues.
+> **Why `INCOMPLETE_TIMEOUT` (and single-queue head-of-line blocking):** Because `/flaky` continuously returns 30% errors (`20%` `503` + `10%` `429`), closing the breaker requires two consecutive `200` probes (`0.7² = 49%`), so multiple `30 s` cooldowns stack during drain and leave `353` `/flaky` events still non-terminal at `300 s`. `run-benchmarks.sh` explicitly records `drainStatus: "INCOMPLETE_TIMEOUT"` and `fullDeliveryDrainSeconds: null` instead of mislabeling an empty outbox as a completed delivery drain. Meanwhile, all `/fast`, `/slow`, and `/trickle` events delivered cleanly (`0` duplicates, `/fast` median `417 ms`), with `/fast` `p95` pushed to `32.01 s` by shared-queue head-of-line blocking from queued `/flaky` retries.
 
 ---
 
