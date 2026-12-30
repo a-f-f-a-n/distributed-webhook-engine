@@ -1,0 +1,174 @@
+{
+  "label": "uncapped-throughput",
+  "gitSha": "a553e39",
+  "timestamp": "2026-12-30T05:45:43.576424+00:00",
+  "k6": {
+    "exitCode": 0,
+    "httpReqsCount": 3604,
+    "httpReqsRate": 118.54739179592875,
+    "acceptedCount": 3602,
+    "httpReqFailedRate": 0,
+    "httpReqDuration": {
+      "avg": 80.43444578385117,
+      "min": 13.4748,
+      "med": 67.79943850000001,
+      "max": 338.812062,
+      "p(90)": 141.9924612,
+      "p(95)": 169.7348961,
+      "thresholds": {
+        "p(95)<200": false
+      }
+    },
+    "healthyDuration": null,
+    "healthyFailed": null,
+    "steadyFailed": null,
+    "checks": {
+      "passes": 3602,
+      "fails": 0,
+      "value": 1
+    }
+  },
+  "drain": {
+    "drainStatus": "COMPLETE",
+    "outboxDrainSeconds": 1.33,
+    "drainElapsedSeconds": 13.58,
+    "fullDeliveryDrainSeconds": 13.58,
+    "dbStatusCounts": {
+      "DELIVERED": 3602,
+      "DEAD_LETTER": 0,
+      "PENDING": 0,
+      "RETRY_SCHEDULED": 0
+    },
+    "sqsQueueDepth": {
+      "visible": 0,
+      "inFlight": 0,
+      "delayed": 0
+    },
+    "outboxTenantDefault": {
+      "failed": 0,
+      "sent": 1801,
+      "pending": 0
+    },
+    "outboxTenantB": {
+      "failed": 0,
+      "sent": 1801,
+      "pending": 0
+    }
+  },
+  "receiver": {
+    "totalReceived": 3602,
+    "uniqueEventIds": 3602,
+    "duplicateDeliveries": 0,
+    "statusCounts": {
+      "200": 3602,
+      "429": 0,
+      "503": 0
+    },
+    "overallE2eLatencyMs": {
+      "count": 3602,
+      "min": 903,
+      "avg": 12029.69,
+      "p50": 12453,
+      "p95": 15561,
+      "p99": 17587,
+      "max": 21791
+    },
+    "byRoute": {
+      "/fast": {
+        "received": 3602,
+        "uniqueDelivered": 3602,
+        "duplicates": 0,
+        "statusCounts": {
+          "200": 3602,
+          "429": 0,
+          "503": 0
+        },
+        "e2eLatencyMs": {
+          "count": 3602,
+          "min": 903,
+          "avg": 12029.69,
+          "p50": 12453,
+          "p95": 15561,
+          "p99": 17587,
+          "max": 21791
+        }
+      }
+    },
+    "byTenant": {
+      "tenant_a": {
+        "received": 1801,
+        "uniqueDelivered": 1801,
+        "duplicates": 0,
+        "statusCounts": {
+          "200": 1801,
+          "429": 0,
+          "503": 0
+        },
+        "e2eLatencyMs": {
+          "count": 1801,
+          "min": 903,
+          "avg": 11921.44,
+          "p50": 12370,
+          "p95": 14950,
+          "p99": 16804,
+          "max": 19798
+        }
+      },
+      "tenant_b": {
+        "received": 1801,
+        "uniqueDelivered": 1801,
+        "duplicates": 0,
+        "statusCounts": {
+          "200": 1801,
+          "429": 0,
+          "503": 0
+        },
+        "e2eLatencyMs": {
+          "count": 1801,
+          "min": 1249,
+          "avg": 12137.94,
+          "p50": 12575,
+          "p95": 15994,
+          "p99": 18172,
+          "max": 21791
+        }
+      }
+    }
+  },
+  "prometheus": {
+    "deliverySuccess": 3602.0,
+    "deliveryFailure": 0.0,
+    "deliveryDlq": 0.0,
+    "deliveryRateLimited": 0.0,
+    "deliveryCircuitOpen": 0.0,
+    "endpointSlotRejected": 3078.0,
+    "vegasIncrease": 190.0,
+    "vegasDecreaseLatency": 183.0,
+    "vegasDecreaseFailure": 0.0,
+    "vegasMinLimit": 11.0,
+    "vegasAvgLimit": 11.5,
+    "deferredConcurrency": 2211.0,
+    "deferredPrematureRetry": 0.0,
+    "pollsTotal": 384.0,
+    "polledMessagesTotal": 4508.0,
+    "visibilityRescheduleCalls": 158.0,
+    "visibilityRescheduleItems": 906.0,
+    "outboxPending": 0.0,
+    "outboxFailed": 0.0,
+    "redisFallback": 0.0,
+    "e2eLatencyCount": 3602.0,
+    "e2eLatencySumSec": 43457.078565193,
+    "e2eLatencyMaxSec": 21.821020347,
+    "jvmHeapUsedMiB": 57.8,
+    "jvmOldGenUsedMiB": 44.18,
+    "jvmEdenUsedMiB": 10.0,
+    "jvmGcAllocatedMiB": 880.0,
+    "jvmGcPauseCount": 20.0,
+    "jvmGcPauseTotalSec": 0.314,
+    "processRssMiB": 355.4,
+    "hikariActive": 0.0,
+    "hikariIdle": 16.0,
+    "hikariPending": 0.0,
+    "hikariMax": 16.0
+  }
+}

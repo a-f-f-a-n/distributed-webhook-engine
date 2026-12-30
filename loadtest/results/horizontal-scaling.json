@@ -1,30 +1,32 @@
 {
-  "gitSha": "a1fc32d",
-  "timestamp": "2026-12-30T03:18:07.740075+00:00",
+  "gitSha": "a553e39",
+  "timestamp": "2026-12-30T05:56:18.694808+00:00",
   "singleInstance": {
     "mode": "single",
-    "timestamp": "2026-12-30T03:15:52.830Z",
+    "timestamp": "2026-12-30T05:54:21.416Z",
     "throughput": {
       "instances": 1,
       "targetCount": 1500,
       "receiverDelayMs": 30,
       "accepted": 1500,
       "non202": 0,
-      "ingestSeconds": 12.81,
-      "ingestRps": 117.11,
+      "ingestSeconds": 13.49,
+      "ingestRps": 111.17,
       "ingressLatencyMs": {
         "count": 1500,
-        "min": 67.59,
-        "avg": 212.54,
-        "p50": 203.29,
-        "p95": 344.57,
-        "p99": 467.02,
-        "max": 613.4
+        "min": 45.63,
+        "avg": 223.19,
+        "p50": 219.68,
+        "p95": 350.17,
+        "p99": 461.06,
+        "max": 532.13
       },
-      "outboxDrainAfterIngestSeconds": 0.43,
-      "fullDeliveryDrainAfterIngestSeconds": 26.89,
-      "totalWallSeconds": 39.7,
-      "effectiveDeliveryRps": 37.78,
+      "drainStatus": "COMPLETE",
+      "outboxDrainAfterIngestSeconds": 0.72,
+      "drainElapsedAfterIngestSeconds": 16.39,
+      "fullDeliveryDrainAfterIngestSeconds": 16.39,
+      "totalWallSeconds": 29.88,
+      "effectiveDeliveryRps": 50.2,
       "reconciliation": {
         "accepted": 1500,
         "delivered": 1500,
@@ -34,12 +36,12 @@
       },
       "e2eLatencyMs": {
         "count": 1500,
-        "min": 2623,
-        "avg": 16978.47,
-        "p50": 17158,
-        "p95": 24653,
-        "p99": 27186,
-        "max": 32338
+        "min": 887,
+        "avg": 9254.1,
+        "p50": 8428,
+        "p95": 15800,
+        "p99": 17055,
+        "max": 19637
       },
       "metrics": {
         "instance_1": {
@@ -57,28 +59,30 @@
   },
   "dualInstance": {
     "mode": "dual",
-    "timestamp": "2026-12-30T03:17:11.591Z",
+    "timestamp": "2026-12-30T05:55:35.278Z",
     "throughput": {
       "instances": 2,
       "targetCount": 1500,
       "receiverDelayMs": 30,
       "accepted": 1500,
       "non202": 0,
-      "ingestSeconds": 22.96,
-      "ingestRps": 65.34,
+      "ingestSeconds": 21.47,
+      "ingestRps": 69.88,
       "ingressLatencyMs": {
         "count": 1500,
-        "min": 72.9,
-        "avg": 380.88,
-        "p50": 356.61,
-        "p95": 654.59,
-        "p99": 1179.01,
-        "max": 1607.61
+        "min": 53.45,
+        "avg": 356.39,
+        "p50": 332.01,
+        "p95": 607.09,
+        "p99": 1221.84,
+        "max": 1727.72
       },
-      "outboxDrainAfterIngestSeconds": 0.25,
-      "fullDeliveryDrainAfterIngestSeconds": 24.42,
-      "totalWallSeconds": 47.38,
-      "effectiveDeliveryRps": 31.66,
+      "drainStatus": "COMPLETE",
+      "outboxDrainAfterIngestSeconds": 0.38,
+      "drainElapsedAfterIngestSeconds": 11.14,
+      "fullDeliveryDrainAfterIngestSeconds": 11.14,
+      "totalWallSeconds": 32.61,
+      "effectiveDeliveryRps": 46.01,
       "reconciliation": {
         "accepted": 1500,
         "delivered": 1500,
@@ -88,16 +92,16 @@
       },
       "e2eLatencyMs": {
         "count": 1500,
-        "min": 1137,
-        "avg": 15704.59,
-        "p50": 16702,
-        "p95": 23970,
-        "p99": 26238,
-        "max": 30790
+        "min": 378,
+        "avg": 6807.46,
+        "p50": 6529,
+        "p95": 14422,
+        "p99": 16571,
+        "max": 21240
       },
       "metrics": {
         "instance_1": {
-          "deliverySuccess": 775,
+          "deliverySuccess": 816,
           "deliveryFailure": 0,
           "rateLimited": 0,
           "circuitOpen": 0,
@@ -107,7 +111,7 @@
           "redisFallback": 0
         },
         "instance_2": {
-          "deliverySuccess": 725,
+          "deliverySuccess": 684,
           "deliveryFailure": 0,
           "rateLimited": 0,
           "circuitOpen": 0,
@@ -130,10 +134,12 @@
         "duplicateDeliveries": 0,
         "sampleMissing": []
       },
-      "fullDrainSeconds": 3.11
+      "drainStatus": "COMPLETE",
+      "drainElapsedSeconds": 5.45,
+      "fullDrainSeconds": 5.45
     },
     "pubSubKillSwitch": {
-      "endpointId": "57283117-e3d3-4025-9617-8a0132e4d8a4",
+      "endpointId": "750451b2-0d32-4596-b4dc-4d8cf4cc2be5",
       "warmDispatchOnInstance2Status": 202,
       "disableOnInstance1Status": 200,
       "dispatchOnInstance2After250msStatus": 409,

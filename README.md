@@ -137,16 +137,22 @@ Local dev keys: `dev-api-key` (`tenant-default`) and `tenant-b-key` (`tenant-b`)
 
 ## Benchmarks & Observability
 
-Measured on a 2 vCPU / 7.8 GiB RAM Linux host against PostgreSQL 16 (`V1`–`V7`), LocalStack 3.8 SQS, and Redis 7 (reproducible via [`loadtest/run-benchmarks.sh`](./loadtest/run-benchmarks.sh); raw outputs in [`loadtest/results/`](./loadtest/results/)):
+Measured on a 2 vCPU / 7.8 GiB RAM Linux host against PostgreSQL 16 (`V1`–`V7`, HikariCP `16`), LocalStack 3.8 SQS, and Redis 7 (reproducible via [`loadtest/run-benchmarks.sh`](./loadtest/run-benchmarks.sh); raw outputs in [`loadtest/results/`](./loadtest/results/)):
 
-- **Before (`e66bf1a`) vs. After (`a1fc32d`) (`k6`, 30s):** Outbox drain dropped from **`69.90s` → `0.56s` (`124.8×` faster)** with **`0` extra outbox rows** (vs. `1,552` on `e66bf1a`), delivering **`3,367 / 3,367` unique events** with **`0` duplicates** (`144.64s` full drain vs. `149.72s`).
-- **Sustained Mixed-Receiver Resilience (`k6`, 3m):** `7,202 / 7,202` accepted (`healthy` ingress `p95 = 45.21 ms`, `0.00%` failures), delivering `/fast` (`3,601 / 3,601`, `p50 417 ms`), `/slow` (`1,622 / 1,622`), and chunked `/trickle` (`359 / 359`, `p50 414 ms`) with `0` duplicates while `/flaky` triggered `9,574` circuit-open visibility reschedules (`drainStatus = INCOMPLETE_TIMEOUT` at `300 s`: `6,849` `DELIVERED`, `353` non-terminal, `0` lost).
-- **Horizontal Scaling (1 vs. 2 Instances):** Two instances (`:8080` and `:8082`) balanced **`775` / `725`** (`1,500 / 1,500` unique, `0` missing, `0` duplicates, `24.42s` drain vs. `26.89s` single), enforced a shared **`10 req/s` Redis limit** (`12` delivered in `1.1s`), and propagated a Redis Pub/Sub endpoint disable (`409 Conflict`) in **`250 ms`**.
-- **Microbenchmarks (32 virtual threads):** `HashedTimingWheel` **`3.15×`** faster than `ScheduledThreadPoolExecutor` (`93.2×` lower p99), `SieveCache` **`1.34×`** faster than synchronized `LinkedHashMap` LRU, and CAS GCRA `0.96×` vs. per-bucket `synchronized` on 2 vCPUs.
+- **Before (`e66bf1a`) vs. After (`a553e39`) (`k6`, 30s):** Outbox drain dropped **`69.90s` → `0.79s` (`88.5×` faster)** with **`0` extra outbox rows** (vs. `1,552`), full delivery drain dropped **`149.72s` → `104.35s`** (`5.55s` above the `98.80s` `20 req/s` floor), ingress `p95` improved **`147.18ms` → `112.07ms`**, overall E2E `p50` dropped **`46.38s` → `30.22s`** (`steady p50 = 15.93s`, `max = 105.66s`), `G1 Old Gen = 42.77 MiB`, and **`3,368 / 3,368` delivered** (`0` duplicates).
+- **Uncapped Multi-Tenant Throughput (`k6`, 30s, `120 req/s`):** `3,602 / 3,602` accepted (`p95 = 169.73 ms`, `k6 exit 0`), drained in **`13.58s`** (`E2E p50 = 12.45s`, `max = 21.79s`, `0` duplicates, `G1 Old Gen = 44.18 MiB`).
+- **Sustained Mixed-Receiver Resilience (`k6`, 3m):** `drainStatus = COMPLETE` in **`246.72s`** (`7,200` `DELIVERED`, `2` `DEAD_LETTER`, `0` lost, `0` duplicates; `healthy` ingress `p95 = 52.90 ms`), delivering `/fast` (`3,601 / 3,601`, `p50 130 ms`, **`p95 296 ms`** — down from `32.01 s`), `/slow` (`1,621 / 1,621`, `p95 865 ms`), and chunked `/trickle` (`360 / 360`, `p95 357 ms`) while batching `6,905` visibility reschedules into `1,342` API calls.
+- **Horizontal Scaling (1 vs. 2 Instances):** Single-instance drain dropped **`26.89s` → `16.39s`** (`50.20 eff req/s`); two instances (`:8080` + `:8082`) balanced **`816` / `684`** (`1,500 / 1,500` unique, `0` missing, `0` duplicates, **`11.14s` drain**), enforced a shared **`10 req/s` Redis limit** (`12` delivered in `1.1s`), and propagated a Redis Pub/Sub endpoint disable (`409 Conflict`) in **`250 ms`**.
+- **Microbenchmarks (32 virtual threads, `a1fc32d`):** `HashedTimingWheel` **`3.15×`** faster than `ScheduledThreadPoolExecutor` (`93.2×` lower p99), `SieveCache` **`1.34×`** faster than synchronized `LinkedHashMap` LRU, and CAS GCRA `0.96×` vs. per-bucket `synchronized` on 2 vCPUs.
+
+Key tuning flags (defaults preserve strict correctness and LocalStack `3.8` compatibility):
+- `webhook.engine.adaptive-concurrency-enabled=true` & `webhook.engine.vegas-rtt-ewma-alpha=0.2` (switch to `false` for fixed per-endpoint concurrency)
+- `webhook.redis.rate-limit-lease-batch-size=1` (opt-in batch leasing e.g. `10` lowers Redis round-trips at higher throughput with looser cross-instance precision)
+- `webhook.aws.sqs.fair-queue-enabled=false` (set `true` on real AWS Standard SQS queues to attach `MessageGroupId = endpointId` on main-queue sends)
 
 ![Grafana Dashboard](docs/images/grafana-dashboard.png)
 
-Full methodology, caveats, and raw JSON links are in [`BENCHMARKS.md`](./BENCHMARKS.md).
+Full phased investigation tables, methodology, caveats, and raw JSON links are in [`BENCHMARKS.md`](./BENCHMARKS.md).
 
 ---
 
