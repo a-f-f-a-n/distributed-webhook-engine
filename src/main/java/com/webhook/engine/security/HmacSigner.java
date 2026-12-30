@@ -15,23 +15,41 @@ import java.util.Objects;
 /**
  * Signs and verifies webhook payloads using HMAC-SHA256 with a timestamp prefix
  * to prevent replay attacks (format: {@code t=<epochSeconds>,v1=<hexSignature>}).
+ * Reuses a thread-local {@link Mac} and streams the timestamp/delimiter/payload directly
+ * to avoid copying large payload strings.
  */
 public class HmacSigner {
 
     private static final String HMAC_SHA256 = "HmacSHA256";
     private static final HexFormat HEX = HexFormat.of();
+    private static final byte[] DOT = new byte[]{'.'};
+    private static final ThreadLocal<Mac> THREAD_LOCAL_MAC = ThreadLocal.withInitial(() -> {
+        try {
+            return Mac.getInstance(HMAC_SHA256);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("HMAC-SHA256 unavailable", e);
+        }
+    });
 
-    public String sign(String secret, Instant timestamp, String payload) {
+    public SecretKeySpec createKeySpec(String secret) {
         Objects.requireNonNull(secret, "secret must not be null");
         if (secret.isEmpty()) {
             throw new IllegalArgumentException("secret must not be empty");
         }
+        return new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), HMAC_SHA256);
+    }
+
+    public String sign(String secret, Instant timestamp, String payload) {
+        return sign(createKeySpec(secret), timestamp, payload);
+    }
+
+    public String sign(SecretKeySpec keySpec, Instant timestamp, String payload) {
+        Objects.requireNonNull(keySpec, "keySpec must not be null");
         Objects.requireNonNull(timestamp, "timestamp must not be null");
         Objects.requireNonNull(payload, "payload must not be null");
 
         long epochSeconds = timestamp.getEpochSecond();
-        String signedContent = epochSeconds + "." + payload;
-        String signatureHex = computeHmacHex(secret, signedContent);
+        String signatureHex = computeHmacHex(keySpec, epochSeconds, payload);
         return "t=" + epochSeconds + ",v1=" + signatureHex;
     }
 
@@ -76,21 +94,22 @@ public class HmacSigner {
             return false;
         }
 
-        String expectedHex = computeHmacHex(secret, timestampSec + "." + payload);
+        String expectedHex = computeHmacHex(createKeySpec(secret), timestampSec, payload);
         return MessageDigest.isEqual(
                 expectedHex.getBytes(StandardCharsets.UTF_8),
                 v1Signature.getBytes(StandardCharsets.UTF_8)
         );
     }
 
-    private String computeHmacHex(String secret, String data) {
+    private String computeHmacHex(SecretKeySpec keySpec, long epochSeconds, String payload) {
         try {
-            Mac mac = Mac.getInstance(HMAC_SHA256);
-            SecretKeySpec keySpec = new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), HMAC_SHA256);
+            Mac mac = THREAD_LOCAL_MAC.get();
             mac.init(keySpec);
-            byte[] raw = mac.doFinal(data.getBytes(StandardCharsets.UTF_8));
+            mac.update(Long.toString(epochSeconds).getBytes(StandardCharsets.UTF_8));
+            mac.update(DOT);
+            byte[] raw = mac.doFinal(payload.getBytes(StandardCharsets.UTF_8));
             return HEX.formatHex(raw);
-        } catch (NoSuchAlgorithmException | InvalidKeyException e) {
+        } catch (InvalidKeyException e) {
             throw new IllegalStateException("Failed to compute HMAC-SHA256", e);
         }
     }

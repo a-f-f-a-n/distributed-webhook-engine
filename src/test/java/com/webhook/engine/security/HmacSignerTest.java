@@ -48,4 +48,29 @@ class HmacSignerTest {
         String valid = signer.sign("secret-1", now, "{}");
         assertFalse(signer.verify("secret-1", "t=1," + valid, "{}", now, Duration.ofMinutes(5)));
     }
+
+    @Test
+    void signsWithPrecomputedKeySpecConcurrently() throws Exception {
+        Instant now = Instant.parse("2026-12-02T12:00:00Z");
+        String secret = "whsec_cached_secret";
+        String payload = "{\"data\":\"" + "x".repeat(1024) + "\"}";
+        String expected = signer.sign(secret, now, payload);
+        var keySpec = signer.createKeySpec(secret);
+
+        java.util.List<Thread> threads = new java.util.ArrayList<>();
+        java.util.concurrent.atomic.AtomicInteger mismatches = new java.util.concurrent.atomic.AtomicInteger();
+        for (int i = 0; i < 16; i++) {
+            threads.add(Thread.ofVirtual().start(() -> {
+                for (int j = 0; j < 20; j++) {
+                    if (!expected.equals(signer.sign(keySpec, now, payload))) {
+                        mismatches.incrementAndGet();
+                    }
+                }
+            }));
+        }
+        for (Thread t : threads) {
+            t.join(5_000L);
+        }
+        org.junit.jupiter.api.Assertions.assertEquals(0, mismatches.get());
+    }
 }

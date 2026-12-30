@@ -606,4 +606,35 @@ class WebhookDeliveryEngineTest {
         assertEquals(0, batchAckQueue.inFlightCount());
         engine.close();
     }
+
+    @Test
+    void cachesDecryptedSecretKeySpecAcrossDeliveries() {
+        java.util.concurrent.atomic.AtomicInteger decryptCalls = new java.util.concurrent.atomic.AtomicInteger();
+        com.webhook.engine.security.SecretEncryptor countingEncryptor =
+                new com.webhook.engine.security.SecretEncryptor("test-encryption-key-16chars") {
+                    @Override
+                    public String decrypt(String value) {
+                        decryptCalls.incrementAndGet();
+                        return super.decrypt(value);
+                    }
+                };
+        String encryptedSecret = countingEncryptor.encrypt("whsec_cached_delivery_secret");
+        repository.saveEndpoint(new WebhookEndpoint(
+                "ep-cached-key", "tenant-key", "https://hooks.key.example.com",
+                encryptedSecret, true, 50, 50, clock.instant()));
+
+        WebhookDeliveryEngine engine = engineBuilder(
+                repository, queue, (url, body, headers) -> new HttpResponse(200, "ok", null))
+                .secretEncryptor(countingEncryptor).maxAttempts(3).build();
+
+        for (int i = 1; i <= 2; i++) {
+            WebhookEvent evt = new WebhookEvent(
+                    "evt-cached-key-" + i, "ep-cached-key", "ping", "{}", Map.of(), 0,
+                    DeliveryStatus.PENDING, clock.instant(), null, null);
+            repository.saveEvent(evt);
+            assertTrue(engine.deliver(evt).delivered());
+        }
+        assertEquals(1, decryptCalls.get());
+        engine.close();
+    }
 }

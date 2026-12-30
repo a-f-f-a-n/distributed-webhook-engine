@@ -8,15 +8,22 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.filter.OncePerRequestFilter;
 
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.security.InvalidKeyException;
 import java.security.MessageDigest;
-import java.util.List;
+import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
+import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.Map;
 import java.util.Objects;
 
 /**
- * Authenticates /api/v1/** requests via X-Api-Key, derives the trusted tenantId,
+ * Authenticates /api/v1/** requests via X-Api-Key using O(1) random-peppered HMAC-SHA256
+ * index lookup plus constant-time equality verification, derives the trusted tenantId,
  * and enforces per-tenant API rate limits.
  */
 public class ApiKeyAuthFilter extends OncePerRequestFilter {
@@ -24,9 +31,20 @@ public class ApiKeyAuthFilter extends OncePerRequestFilter {
     public static final String HEADER_API_KEY = "X-Api-Key";
     public static final String ATTR_TENANT_ID = "authenticatedTenantId";
 
+    private static final String HMAC_SHA256 = "HmacSHA256";
+    private static final HexFormat HEX = HexFormat.of();
+    private static final ThreadLocal<Mac> THREAD_LOCAL_MAC = ThreadLocal.withInitial(() -> {
+        try {
+            return Mac.getInstance(HMAC_SHA256);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("HMAC-SHA256 unavailable", e);
+        }
+    });
+
     private record KeyEntry(byte[] keyBytes, String tenantId) {}
 
-    private final List<KeyEntry> apiKeyEntries;
+    private final SecretKeySpec pepperKey;
+    private final Map<String, KeyEntry> apiKeyIndex;
     private final RateLimiter apiRateLimiter;
     private final int apiRequestsPerSecond;
     private final int apiBurstCapacity;
@@ -44,9 +62,15 @@ public class ApiKeyAuthFilter extends OncePerRequestFilter {
         if (apiBurstCapacity <= 0) {
             throw new IllegalArgumentException("apiBurstCapacity must be > 0");
         }
-        this.apiKeyEntries = apiKeysToTenants.entrySet().stream()
-                .map(e -> new KeyEntry(e.getKey().getBytes(StandardCharsets.UTF_8), e.getValue()))
-                .toList();
+        byte[] pepper = new byte[32];
+        new SecureRandom().nextBytes(pepper);
+        this.pepperKey = new SecretKeySpec(pepper, HMAC_SHA256);
+        Map<String, KeyEntry> index = new HashMap<>(Math.max(16, apiKeysToTenants.size() * 2));
+        for (Map.Entry<String, String> e : apiKeysToTenants.entrySet()) {
+            byte[] keyBytes = e.getKey().getBytes(StandardCharsets.UTF_8);
+            index.put(computePepperDigest(keyBytes), new KeyEntry(keyBytes, e.getValue()));
+        }
+        this.apiKeyIndex = Map.copyOf(index);
         this.apiRequestsPerSecond = apiRequestsPerSecond;
         this.apiBurstCapacity = apiBurstCapacity;
     }
@@ -83,12 +107,20 @@ public class ApiKeyAuthFilter extends OncePerRequestFilter {
             return null;
         }
         byte[] providedBytes = providedKey.getBytes(StandardCharsets.UTF_8);
-        String matchedTenant = null;
-        for (KeyEntry entry : apiKeyEntries) {
-            if (MessageDigest.isEqual(entry.keyBytes(), providedBytes)) {
-                matchedTenant = entry.tenantId();
-            }
+        KeyEntry entry = apiKeyIndex.get(computePepperDigest(providedBytes));
+        if (entry == null) {
+            return null;
         }
-        return matchedTenant;
+        return MessageDigest.isEqual(entry.keyBytes(), providedBytes) ? entry.tenantId() : null;
+    }
+
+    private String computePepperDigest(byte[] keyBytes) {
+        try {
+            Mac mac = THREAD_LOCAL_MAC.get();
+            mac.init(pepperKey);
+            return HEX.formatHex(mac.doFinal(keyBytes));
+        } catch (InvalidKeyException e) {
+            throw new IllegalStateException("Failed to hash API key", e);
+        }
     }
 }

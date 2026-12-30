@@ -31,4 +31,30 @@ class SecretEncryptorTest {
         assertNotEquals(trickySecret, encrypted);
         assertEquals(trickySecret, enc.decrypt(encrypted));
     }
+
+    @Test
+    void recoversCleanlyAfterCorruptCiphertextAndWorksConcurrently() throws Exception {
+        SecretEncryptor enc = new SecretEncryptor("test-master-key-concurrent-12345");
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                () -> enc.decrypt("enc:v1:!!!not-base64!!!"));
+        String roundTrip = enc.encrypt("whsec_after_error");
+        assertEquals("whsec_after_error", enc.decrypt(roundTrip));
+
+        java.util.List<Thread> threads = new java.util.ArrayList<>();
+        java.util.concurrent.atomic.AtomicInteger errors = new java.util.concurrent.atomic.AtomicInteger();
+        for (int i = 0; i < 16; i++) {
+            final int id = i;
+            threads.add(Thread.ofVirtual().start(() -> {
+                String secret = "whsec_worker_" + id;
+                String cipher = enc.encrypt(secret);
+                if (!secret.equals(enc.decrypt(cipher))) {
+                    errors.incrementAndGet();
+                }
+            }));
+        }
+        for (Thread t : threads) {
+            t.join(5_000L);
+        }
+        assertEquals(0, errors.get());
+    }
 }

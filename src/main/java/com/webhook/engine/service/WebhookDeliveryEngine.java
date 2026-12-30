@@ -17,6 +17,7 @@ import com.webhook.engine.resilience.CircuitBreaker;
 import com.webhook.engine.resilience.DeficitRoundRobinScheduler;
 import com.webhook.engine.resilience.ExponentialBackoffJitter;
 import com.webhook.engine.resilience.RateLimiter;
+import com.webhook.engine.resilience.SieveCache;
 import com.webhook.engine.security.HmacSigner;
 import com.webhook.engine.security.SecretEncryptor;
 import io.micrometer.core.instrument.Counter;
@@ -29,6 +30,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
 
+import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -42,7 +44,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -92,10 +93,29 @@ public class WebhookDeliveryEngine implements AutoCloseable {
     private final Duration deliveryLeaseDuration;
     private final Duration maxEventAge;
     private final Clock clock;
-    private final ConcurrentMap<String, CachedEndpoint> endpointCache =
-            new ConcurrentHashMap<>();
+    private static final byte[] COLON = new byte[]{':'};
+    private static final byte[] PIPE = new byte[]{'|'};
+    private static final ThreadLocal<MessageDigest> THREAD_LOCAL_SHA256 = ThreadLocal.withInitial(() -> {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    });
 
-    private record CachedEndpoint(WebhookEndpoint endpoint, Instant expiresAt) {}
+    private final SieveCache<String, CachedEndpoint> endpointCache =
+            new SieveCache<>(MAX_ENDPOINT_CACHE_SIZE);
+
+    private static final class CachedEndpoint {
+        final WebhookEndpoint endpoint;
+        final Instant expiresAt;
+        volatile SecretKeySpec cachedHmacKey;
+
+        CachedEndpoint(WebhookEndpoint endpoint, Instant expiresAt) {
+            this.endpoint = endpoint;
+            this.expiresAt = expiresAt;
+        }
+    }
 
     private final Counter successCounter;
     private final Counter failureCounter;
@@ -399,16 +419,17 @@ public class WebhookDeliveryEngine implements AutoCloseable {
             return DeliveryResult.deferred("Endpoint concurrency limit reached");
         }
         try {
-            WebhookEndpoint endpoint = resolveEndpoint(current.endpointId()).orElse(null);
-            if (endpoint == null || !endpoint.enabled()) {
+            CachedEndpoint cachedEndpoint = resolveCachedEndpoint(current.endpointId()).orElse(null);
+            if (cachedEndpoint == null || !cachedEndpoint.endpoint.enabled()) {
                 WebhookEvent claimed = repository.tryClaimForDelivery(current, now, now.plus(deliveryLeaseDuration)).orElse(null);
                 if (claimed == null) {
                     log.debug("Event {} already claimed by another worker; leaving unacknowledged for recovery", current.eventId());
                     return DeliveryResult.deferred("Delivery already claimed");
                 }
-                String reason = endpoint == null ? "Endpoint not found" : "Endpoint disabled";
+                String reason = cachedEndpoint == null ? "Endpoint not found" : "Endpoint disabled";
                 return deadLetterWithOutbox(claimed, reason, "disabled-endpoint");
             }
+            WebhookEndpoint endpoint = cachedEndpoint.endpoint;
 
             Duration age = Duration.between(current.generationStartedAt(), now);
             if (age.compareTo(maxEventAge) >= 0) {
@@ -469,10 +490,15 @@ public class WebhookDeliveryEngine implements AutoCloseable {
 
                 String signature;
                 try {
-                    String plaintextSecret = secretEncryptor != null
-                            ? secretEncryptor.decrypt(endpoint.signingSecret())
-                            : endpoint.signingSecret();
-                    signature = hmacSigner.sign(plaintextSecret, now, claimed.payload());
+                    SecretKeySpec hmacKey = cachedEndpoint.cachedHmacKey;
+                    if (hmacKey == null) {
+                        String plaintextSecret = secretEncryptor != null
+                                ? secretEncryptor.decrypt(endpoint.signingSecret())
+                                : endpoint.signingSecret();
+                        hmacKey = hmacSigner.createKeySpec(plaintextSecret);
+                        cachedEndpoint.cachedHmacKey = hmacKey;
+                    }
+                    signature = hmacSigner.sign(hmacKey, now, claimed.payload());
                 } catch (IllegalArgumentException | IllegalStateException e) {
                     String reason = "Credential/signing error: " + e.getMessage();
                     DeliveryResult result = deadLetterWithOutbox(claimed, reason, "crypto-error");
@@ -633,36 +659,42 @@ public class WebhookDeliveryEngine implements AutoCloseable {
     }
 
     static String computeFingerprint(String endpointId, String eventType, String payload) {
-        try {
-            var digest = MessageDigest.getInstance("SHA-256");
-            String canonical = endpointId.length() + ":" + endpointId + "|"
-                    + eventType.length() + ":" + eventType + "|"
-                    + payload.length() + ":" + payload;
-            byte[] hash = digest.digest(canonical.getBytes(StandardCharsets.UTF_8));
-            return HexFormat.of().formatHex(hash);
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException("SHA-256 unavailable", e);
-        }
+        MessageDigest digest = THREAD_LOCAL_SHA256.get();
+        digest.reset();
+        updateLengthPrefixed(digest, endpointId);
+        digest.update(PIPE);
+        updateLengthPrefixed(digest, eventType);
+        digest.update(PIPE);
+        updateLengthPrefixed(digest, payload);
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static void updateLengthPrefixed(MessageDigest digest, String value) {
+        digest.update(Integer.toString(value.length()).getBytes(StandardCharsets.UTF_8));
+        digest.update(COLON);
+        digest.update(value.getBytes(StandardCharsets.UTF_8));
     }
 
     public void invalidateEndpointCache(String endpointId) {
-        endpointCache.remove(endpointId);
+        endpointCache.invalidate(endpointId);
     }
 
     private Optional<WebhookEndpoint> resolveEndpoint(String endpointId) {
+        return resolveCachedEndpoint(endpointId).map(c -> c.endpoint);
+    }
+
+    private Optional<CachedEndpoint> resolveCachedEndpoint(String endpointId) {
         Instant now = clock.instant();
         CachedEndpoint cached = endpointCache.get(endpointId);
-        if (cached != null && cached.expiresAt().isAfter(now)) {
-            return Optional.of(cached.endpoint());
-        }
-        if (endpointCache.size() >= MAX_ENDPOINT_CACHE_SIZE) {
-            endpointCache.entrySet().removeIf(e -> !e.getValue().expiresAt().isAfter(now));
-            if (endpointCache.size() >= MAX_ENDPOINT_CACHE_SIZE) {
-                endpointCache.clear();
-            }
+        if (cached != null && cached.expiresAt.isAfter(now)) {
+            return Optional.of(cached);
         }
         Optional<WebhookEndpoint> loaded = repository.findEndpointById(endpointId);
-        loaded.ifPresent(ep -> endpointCache.put(endpointId, new CachedEndpoint(ep, now.plus(ENDPOINT_CACHE_TTL))));
-        return loaded;
+        if (loaded.isEmpty()) {
+            return Optional.empty();
+        }
+        CachedEndpoint entry = new CachedEndpoint(loaded.get(), now.plus(ENDPOINT_CACHE_TTL));
+        endpointCache.put(endpointId, entry);
+        return Optional.of(entry);
     }
 }
