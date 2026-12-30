@@ -180,5 +180,30 @@ class PostgresOutboxIntegrationTest {
         clock.advance(Duration.ofHours(25));
         assertTrue(adapter.purgeSentOlderThan(clock.instant().minus(Duration.ofHours(24))) >= 1);
         assertTrue(adapter.purgeExpired() >= 1);
+
+        // Single-upsert tryAcquire reclaims expired key atomically without prior purge
+        var fresh = adapter.tryAcquire("tenant-upsert", "exp-key", "fp-old", "evt-old", Duration.ofSeconds(10));
+        assertEquals(Outcome.ACQUIRED, fresh.outcome());
+        clock.advance(Duration.ofSeconds(11));
+        var reclaimedKey = adapter.tryAcquire("tenant-upsert", "exp-key", "fp-new", "evt-new", Duration.ofSeconds(10));
+        assertEquals(Outcome.ACQUIRED, reclaimedKey.outcome());
+        var replayNew = adapter.tryAcquire("tenant-upsert", "exp-key", "fp-new", "evt-ignored", Duration.ofSeconds(10));
+        assertEquals(Outcome.REPLAY, replayNew.outcome());
+        assertEquals("evt-new", replayNew.existingEventId());
+
+        // preSerializedEventJson is stored directly in webhook_outbox
+        WebhookEvent preSerEvt = new WebhookEvent(
+                "pg-evt-preser", "pg-ep-rb", "order.created", "{\"pre\":true}", Map.of(), 0,
+                DeliveryStatus.PENDING, clock.instant(), null, null
+        );
+        String customJson = "{\"eventId\":\"pg-evt-preser\",\"endpointId\":\"pg-ep-rb\",\"eventType\":\"order.created\",\"payload\":\"{\\\"pre\\\":true}\"}";
+        var preSerRes = adapter.ingestAtomically(
+                preSerEvt, "tenant-rb", "preser-key", "fp-preser", Duration.ofHours(1), adapter, adapter, customJson);
+        assertEquals(Outcome.ACQUIRED, preSerRes.outcome());
+        var claimedPreSer = adapter.claimBatch(10, Duration.ofSeconds(30)).stream()
+                .filter(e -> "pg-evt-preser".equals(e.eventId()))
+                .findFirst()
+                .orElseThrow();
+        assertEquals(customJson, claimedPreSer.rawPayloadJson());
     }
 }

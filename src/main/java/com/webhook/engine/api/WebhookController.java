@@ -137,7 +137,7 @@ public class WebhookController {
             HttpServletRequest httpRequest) {
         String tenantId = requireTenant(httpRequest);
         String normalizedIdempotencyKey = normalizeAndValidateIdempotencyKey(idempotencyKey);
-        WebhookEndpoint endpoint = repository.findEndpointById(request.endpointId())
+        WebhookEndpoint endpoint = deliveryEngine.findEndpointCached(request.endpointId())
                 .filter(ep -> tenantId.equals(ep.tenantId()))
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Endpoint not found"));
         if (!endpoint.enabled()) {
@@ -179,15 +179,18 @@ public class WebhookController {
                 null,
                 null
         );
+        String serializedEvent;
         try {
-            if (objectMapper.writeValueAsBytes(event).length > MAX_SQS_SERIALIZED_BYTES) {
+            byte[] serializedBytes = objectMapper.writeValueAsBytes(event);
+            if (serializedBytes.length > MAX_SQS_SERIALIZED_BYTES) {
                 throw new IllegalArgumentException(
                         "Serialized webhook event exceeds maximum allowed SQS message size of 240 KiB");
             }
+            serializedEvent = new String(serializedBytes, StandardCharsets.UTF_8);
         } catch (JsonProcessingException e) {
             throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "Failed to serialize webhook event", e);
         }
-        WebhookEvent submitted = deliveryEngine.submit(event, normalizedIdempotencyKey);
+        WebhookEvent submitted = deliveryEngine.submit(event, normalizedIdempotencyKey, serializedEvent);
         return ResponseEntity.accepted().body(new DispatchWebhookResponse(submitted.eventId(), submitted.status()));
     }
 

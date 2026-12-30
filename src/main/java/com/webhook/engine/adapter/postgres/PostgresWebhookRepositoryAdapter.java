@@ -116,6 +116,21 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
             Duration idempotencyTtl,
             IdempotencyStorePort idempotencyStore,
             OutboxPort outbox) {
+        return ingestAtomically(event, tenantId, idempotencyKey, requestFingerprint, idempotencyTtl,
+                idempotencyStore, outbox, null);
+    }
+
+    @Override
+    @Transactional
+    public AcquireResult ingestAtomically(
+            WebhookEvent event,
+            String tenantId,
+            String idempotencyKey,
+            String requestFingerprint,
+            Duration idempotencyTtl,
+            IdempotencyStorePort idempotencyStore,
+            OutboxPort outbox,
+            String preSerializedEventJson) {
         if (idempotencyKey != null && !idempotencyKey.isBlank()) {
             IdempotencyStorePort store = (idempotencyStore != null && idempotencyStore != this) ? idempotencyStore : this;
             AcquireResult res = store.tryAcquire(tenantId, idempotencyKey, requestFingerprint, event.eventId(), idempotencyTtl);
@@ -125,9 +140,9 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
         }
         saveEvent(event);
         if (outbox != null && outbox != this) {
-            outbox.append(Destination.MAIN, 0, event);
+            outbox.append(Destination.MAIN, 0, event, preSerializedEventJson);
         } else {
-            append(Destination.MAIN, 0, event);
+            append(Destination.MAIN, 0, event, preSerializedEventJson);
         }
         return AcquireResult.acquired();
     }
@@ -318,16 +333,16 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
             Duration ttl) {
         Instant now = clock.instant();
         Instant expiresAt = now.plus(ttl);
-        jdbc.update(
-                "DELETE FROM webhook_idempotency WHERE tenant_id = ? AND idempotency_key = ? AND expires_at <= ?",
-                tenantId, idempotencyKey, Timestamp.from(now)
-        );
         int inserted = jdbc.update("""
                 INSERT INTO webhook_idempotency (tenant_id, idempotency_key, request_fingerprint, event_id, expires_at)
                 VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
+                ON CONFLICT (tenant_id, idempotency_key) DO UPDATE
+                SET request_fingerprint = EXCLUDED.request_fingerprint,
+                    event_id = EXCLUDED.event_id,
+                    expires_at = EXCLUDED.expires_at
+                WHERE webhook_idempotency.expires_at <= ?
                 """,
-                tenantId, idempotencyKey, requestFingerprint, eventId, Timestamp.from(expiresAt)
+                tenantId, idempotencyKey, requestFingerprint, eventId, Timestamp.from(expiresAt), Timestamp.from(now)
         );
         if (inserted > 0) {
             return AcquireResult.acquired();
@@ -348,7 +363,13 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
 
     @Override
     public void append(Destination destination, int delaySeconds, WebhookEvent event) {
+        append(destination, delaySeconds, event, null);
+    }
+
+    @Override
+    public void append(Destination destination, int delaySeconds, WebhookEvent event, String preSerializedJson) {
         Instant now = clock.instant();
+        String payloadJson = preSerializedJson != null ? preSerializedJson : toJson(event, "WebhookEvent");
         jdbc.update("""
                 INSERT INTO webhook_outbox (event_id, destination, delay_seconds, payload_json, status, attempts, available_at, created_at)
                 VALUES (?, ?, ?, ?, 'PENDING', 0, ?, ?)
@@ -356,7 +377,7 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
                 event.eventId(),
                 destination.name(),
                 delaySeconds,
-                toJson(event, "WebhookEvent"),
+                payloadJson,
                 Timestamp.from(now),
                 Timestamp.from(now)
         );

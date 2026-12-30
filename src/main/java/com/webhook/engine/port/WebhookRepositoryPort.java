@@ -27,6 +27,18 @@ public interface WebhookRepositoryPort {
             IdempotencyStorePort idempotencyStore,
             OutboxPort outbox);
 
+    default IdempotencyStorePort.AcquireResult ingestAtomically(
+            WebhookEvent event,
+            String tenantId,
+            String idempotencyKey,
+            String requestFingerprint,
+            Duration idempotencyTtl,
+            IdempotencyStorePort idempotencyStore,
+            OutboxPort outbox,
+            String preSerializedEventJson) {
+        return ingestAtomically(event, tenantId, idempotencyKey, requestFingerprint, idempotencyTtl, idempotencyStore, outbox);
+    }
+
     boolean transitionEventState(WebhookEvent expectedCurrent, WebhookEvent next);
 
     boolean transitionWithAttempt(

@@ -204,18 +204,27 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         }
     }
 
+    public Optional<WebhookEndpoint> findEndpointCached(String endpointId) {
+        return resolveEndpoint(endpointId);
+    }
+
     public WebhookEvent submit(WebhookEvent event) {
-        return submit(event, null);
+        return submit(event, null, null);
     }
 
     public WebhookEvent submit(WebhookEvent event, String idempotencyKey) {
+        return submit(event, idempotencyKey, null);
+    }
+
+    public WebhookEvent submit(WebhookEvent event, String idempotencyKey, String preSerializedEventJson) {
         WebhookEndpoint endpoint = resolveEndpoint(event.endpointId())
                 .orElseThrow(() -> new IllegalArgumentException("Unknown endpoint: " + event.endpointId()));
         String fingerprint = (idempotencyKey != null && !idempotencyKey.isBlank())
                 ? computeFingerprint(event.endpointId(), event.eventType(), event.payload())
                 : "";
         IdempotencyStorePort.AcquireResult result = repository.ingestAtomically(
-                event, endpoint.tenantId(), idempotencyKey, fingerprint, IDEMPOTENCY_TTL, idempotencyStore, outbox);
+                event, endpoint.tenantId(), idempotencyKey, fingerprint, IDEMPOTENCY_TTL,
+                idempotencyStore, outbox, preSerializedEventJson);
         if (result.outcome() == IdempotencyStorePort.Outcome.CONFLICT) {
             throw new DuplicateEventException(idempotencyKey);
         }

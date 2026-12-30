@@ -37,6 +37,10 @@ public interface OutboxPort {
 
     void append(Destination destination, int delaySeconds, WebhookEvent event);
 
+    default void append(Destination destination, int delaySeconds, WebhookEvent event, String preSerializedJson) {
+        append(destination, delaySeconds, event);
+    }
+
     List<OutboxEntry> claimBatch(int limit, Duration leaseDuration);
 
     boolean markSent(long outboxId, String leaseToken);

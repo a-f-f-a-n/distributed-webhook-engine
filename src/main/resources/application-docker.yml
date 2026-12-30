@@ -5,6 +5,9 @@ spring:
     url: jdbc:postgresql://localhost:5432/webhook_engine
     username: webhook
     password: webhook
+    hikari:
+      maximum-pool-size: 32
+      minimum-idle: 8
 
 webhook:
   aws:
