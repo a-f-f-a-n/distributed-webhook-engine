@@ -99,4 +99,33 @@ class LocalStackRecoveryIntegrationTest {
         assertEquals(1, dlqMessages.size());
         assertEquals("{not-valid-json", dlqMessages.getFirst().body());
     }
+
+    @Test
+    void publishesMultipleLargePayloadsExceedingSingleBatchByteLimit() throws Exception {
+        String largeBatchQueueUrl = sqsClient.createQueue(
+                CreateQueueRequest.builder().queueName("test-webhooks-large-batch-queue").build()).queueUrl();
+        SqsWebhookQueueAdapter queue = new SqsWebhookQueueAdapter(sqsClient, objectMapper, largeBatchQueueUrl, dlqUrl, 10);
+
+        String largePayload = "{\"data\":\"" + "a".repeat(130 * 1024) + "\"}";
+        java.util.List<com.webhook.engine.port.WebhookQueuePort.BatchEnqueueItem> items = new java.util.ArrayList<>();
+        for (int i = 1; i <= 3; i++) {
+            WebhookEvent event = new WebhookEvent(
+                    "ls-large-" + i, "ep-1", "order.large", largePayload, Map.of(), 0,
+                    DeliveryStatus.PENDING, Instant.parse("2026-12-03T12:00:00Z"), null, null
+            );
+            String rawJson = objectMapper.writeValueAsString(event);
+            items.add(new com.webhook.engine.port.WebhookQueuePort.BatchEnqueueItem(
+                    "large-" + i, event, rawJson, com.webhook.engine.port.OutboxPort.Destination.MAIN, 0));
+        }
+
+        var result = queue.enqueueBatch(items);
+        assertEquals(3, result.succeededIds().size());
+        assertTrue(result.failedErrors().isEmpty());
+
+        var polled = queue.poll(10);
+        assertEquals(3, polled.size());
+        queue.acknowledgeBatch(polled.stream()
+                .map(com.webhook.engine.port.WebhookQueuePort.QueueMessage::receiptHandle)
+                .toList());
+    }
 }

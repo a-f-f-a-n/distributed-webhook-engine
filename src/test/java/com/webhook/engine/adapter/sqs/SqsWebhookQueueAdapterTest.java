@@ -154,6 +154,7 @@ class SqsWebhookQueueAdapterTest {
         assertEquals(1, result.failedErrors().size());
         var sqsErr = (software.amazon.awssdk.services.sqs.model.SqsException) result.failedErrors().get("b-1");
         assertEquals(400, sqsErr.statusCode());
+        assertEquals("InvalidParameter", sqsErr.awsErrorDetails().errorCode());
 
         ArgumentCaptor<software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest> captor =
                 ArgumentCaptor.forClass(software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest.class);
@@ -165,6 +166,95 @@ class SqsWebhookQueueAdapterTest {
         assertEquals(1, captor.getAllValues().get(2).entries().size());
         assertEquals("https://sqs.us-east-1.amazonaws.com/123456789012/webhooks-dlq",
                 captor.getAllValues().get(2).queueUrl());
+    }
+
+    @Test
+    void partitionsBatchesByUtf8ByteSizeAndIsolatesOversizedSoloEntry() {
+        SqsWebhookQueueAdapter byteLimitedAdapter = new SqsWebhookQueueAdapter(
+                sqsClient,
+                objectMapper,
+                "https://sqs.us-east-1.amazonaws.com/123456789012/webhooks",
+                "https://sqs.us-east-1.amazonaws.com/123456789012/webhooks-dlq",
+                30,
+                100
+        );
+        String sixtyUtf8Bytes = "é".repeat(30); // 30 chars, 60 UTF-8 bytes
+        String oversizedBody = "x".repeat(120);
+        List<com.webhook.engine.port.WebhookQueuePort.BatchEnqueueItem> items = List.of(
+                new com.webhook.engine.port.WebhookQueuePort.BatchEnqueueItem(
+                        "u-1", sampleEvent(), sixtyUtf8Bytes, com.webhook.engine.port.OutboxPort.Destination.MAIN, 0),
+                new com.webhook.engine.port.WebhookQueuePort.BatchEnqueueItem(
+                        "u-2", sampleEvent(), sixtyUtf8Bytes, com.webhook.engine.port.OutboxPort.Destination.MAIN, 0),
+                new com.webhook.engine.port.WebhookQueuePort.BatchEnqueueItem(
+                        "u-big", sampleEvent(), oversizedBody, com.webhook.engine.port.OutboxPort.Destination.MAIN, 0),
+                new com.webhook.engine.port.WebhookQueuePort.BatchEnqueueItem(
+                        "u-small", sampleEvent(), "{}", com.webhook.engine.port.OutboxPort.Destination.MAIN, 0)
+        );
+        when(sqsClient.sendMessageBatch(any(software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest.class)))
+                .thenAnswer(inv -> {
+                    software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest req = inv.getArgument(0);
+                    List<software.amazon.awssdk.services.sqs.model.SendMessageBatchResultEntry> ok = req.entries().stream()
+                            .map(e -> software.amazon.awssdk.services.sqs.model.SendMessageBatchResultEntry.builder()
+                                    .id(e.id()).messageId("m-" + e.id()).build())
+                            .toList();
+                    return software.amazon.awssdk.services.sqs.model.SendMessageBatchResponse.builder()
+                            .successful(ok).build();
+                });
+
+        var result = byteLimitedAdapter.enqueueBatch(items);
+
+        assertEquals(4, result.succeededIds().size());
+        assertEquals(0, result.failedErrors().size());
+
+        ArgumentCaptor<software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest> captor =
+                ArgumentCaptor.forClass(software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest.class);
+        verify(sqsClient, org.mockito.Mockito.times(4)).sendMessageBatch(captor.capture());
+        assertEquals(List.of("u-1"), captor.getAllValues().get(0).entries().stream().map(e -> e.id()).toList());
+        assertEquals(List.of("u-2"), captor.getAllValues().get(1).entries().stream().map(e -> e.id()).toList());
+        assertEquals(List.of("u-big"), captor.getAllValues().get(2).entries().stream().map(e -> e.id()).toList());
+        assertEquals(List.of("u-small"), captor.getAllValues().get(3).entries().stream().map(e -> e.id()).toList());
+    }
+
+    @Test
+    void splitsBatchInHalfOnBatchRequestTooLongException() {
+        List<com.webhook.engine.port.WebhookQueuePort.BatchEnqueueItem> items = List.of(
+                new com.webhook.engine.port.WebhookQueuePort.BatchEnqueueItem(
+                        "s-1", sampleEvent(), "{\"n\":1}", com.webhook.engine.port.OutboxPort.Destination.MAIN, 0),
+                new com.webhook.engine.port.WebhookQueuePort.BatchEnqueueItem(
+                        "s-2", sampleEvent(), "{\"n\":2}", com.webhook.engine.port.OutboxPort.Destination.MAIN, 0),
+                new com.webhook.engine.port.WebhookQueuePort.BatchEnqueueItem(
+                        "s-3", sampleEvent(), "{\"n\":3}", com.webhook.engine.port.OutboxPort.Destination.MAIN, 0),
+                new com.webhook.engine.port.WebhookQueuePort.BatchEnqueueItem(
+                        "s-4", sampleEvent(), "{\"n\":4}", com.webhook.engine.port.OutboxPort.Destination.MAIN, 0)
+        );
+        when(sqsClient.sendMessageBatch(any(software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest.class)))
+                .thenAnswer(inv -> {
+                    software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest req = inv.getArgument(0);
+                    if (req.entries().size() > 2) {
+                        throw software.amazon.awssdk.services.sqs.model.BatchRequestTooLongException.builder()
+                                .statusCode(400)
+                                .message("too long")
+                                .build();
+                    }
+                    List<software.amazon.awssdk.services.sqs.model.SendMessageBatchResultEntry> ok = req.entries().stream()
+                            .map(e -> software.amazon.awssdk.services.sqs.model.SendMessageBatchResultEntry.builder()
+                                    .id(e.id()).messageId("m-" + e.id()).build())
+                            .toList();
+                    return software.amazon.awssdk.services.sqs.model.SendMessageBatchResponse.builder()
+                            .successful(ok).build();
+                });
+
+        var result = adapter.enqueueBatch(items);
+
+        assertEquals(4, result.succeededIds().size());
+        assertEquals(0, result.failedErrors().size());
+
+        ArgumentCaptor<software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest> captor =
+                ArgumentCaptor.forClass(software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest.class);
+        verify(sqsClient, org.mockito.Mockito.times(3)).sendMessageBatch(captor.capture());
+        assertEquals(4, captor.getAllValues().get(0).entries().size());
+        assertEquals(2, captor.getAllValues().get(1).entries().size());
+        assertEquals(2, captor.getAllValues().get(2).entries().size());
     }
 
     @Test

@@ -6,7 +6,9 @@ import com.webhook.engine.domain.WebhookEvent;
 import com.webhook.engine.port.WebhookQueuePort;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
 import software.amazon.awssdk.services.sqs.SqsClient;
+import software.amazon.awssdk.services.sqs.model.BatchRequestTooLongException;
 import software.amazon.awssdk.services.sqs.model.ChangeMessageVisibilityRequest;
 import software.amazon.awssdk.services.sqs.model.DeleteMessageBatchRequest;
 import software.amazon.awssdk.services.sqs.model.DeleteMessageBatchRequestEntry;
@@ -18,6 +20,7 @@ import software.amazon.awssdk.services.sqs.model.SendMessageBatchRequestEntry;
 import software.amazon.awssdk.services.sqs.model.SendMessageRequest;
 import software.amazon.awssdk.services.sqs.model.SqsException;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -30,17 +33,21 @@ public class SqsWebhookQueueAdapter implements WebhookQueuePort {
     private static final Logger log = LoggerFactory.getLogger(SqsWebhookQueueAdapter.class);
     public static final int MAX_SQS_DELAY_SECONDS = 900;
     public static final int DEFAULT_VISIBILITY_TIMEOUT_SECONDS = 30;
+    static final int DEFAULT_MAX_BATCH_BYTES = 250 * 1024;
     private static final int MAX_SQS_BATCH_SIZE = 10;
     private static final int MAX_VISIBILITY_TIMEOUT_SECONDS = 43_200;
+
+    private record PreparedEntry(BatchEnqueueItem item, SendMessageBatchRequestEntry entry, int utf8Bytes) {}
 
     private final SqsClient sqsClient;
     private final ObjectMapper objectMapper;
     private final String queueUrl;
     private final String dlqUrl;
     private final int visibilityTimeoutSeconds;
+    private final int maxBatchBytes;
 
     public SqsWebhookQueueAdapter(SqsClient sqsClient, ObjectMapper objectMapper, String queueUrl, String dlqUrl) {
-        this(sqsClient, objectMapper, queueUrl, dlqUrl, DEFAULT_VISIBILITY_TIMEOUT_SECONDS);
+        this(sqsClient, objectMapper, queueUrl, dlqUrl, DEFAULT_VISIBILITY_TIMEOUT_SECONDS, DEFAULT_MAX_BATCH_BYTES);
     }
 
     public SqsWebhookQueueAdapter(
@@ -49,6 +56,16 @@ public class SqsWebhookQueueAdapter implements WebhookQueuePort {
             String queueUrl,
             String dlqUrl,
             int visibilityTimeoutSeconds) {
+        this(sqsClient, objectMapper, queueUrl, dlqUrl, visibilityTimeoutSeconds, DEFAULT_MAX_BATCH_BYTES);
+    }
+
+    SqsWebhookQueueAdapter(
+            SqsClient sqsClient,
+            ObjectMapper objectMapper,
+            String queueUrl,
+            String dlqUrl,
+            int visibilityTimeoutSeconds,
+            int maxBatchBytes) {
         this.sqsClient = Objects.requireNonNull(sqsClient, "sqsClient must not be null");
         this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper must not be null");
         this.queueUrl = Objects.requireNonNull(queueUrl, "queueUrl must not be null");
@@ -56,7 +73,11 @@ public class SqsWebhookQueueAdapter implements WebhookQueuePort {
         if (visibilityTimeoutSeconds <= 0) {
             throw new IllegalArgumentException("visibilityTimeoutSeconds must be > 0");
         }
+        if (maxBatchBytes <= 0) {
+            throw new IllegalArgumentException("maxBatchBytes must be > 0");
+        }
         this.visibilityTimeoutSeconds = visibilityTimeoutSeconds;
+        this.maxBatchBytes = maxBatchBytes;
     }
 
     @Override
@@ -103,53 +124,92 @@ public class SqsWebhookQueueAdapter implements WebhookQueuePort {
             boolean allowDelay,
             List<String> succeeded,
             Map<String, RuntimeException> failed) {
-        for (int start = 0; start < items.size(); start += MAX_SQS_BATCH_SIZE) {
-            List<BatchEnqueueItem> chunk = items.subList(start, Math.min(start + MAX_SQS_BATCH_SIZE, items.size()));
-            List<SendMessageBatchRequestEntry> entries = new ArrayList<>(chunk.size());
-            List<BatchEnqueueItem> validChunk = new ArrayList<>(chunk.size());
-            for (BatchEnqueueItem item : chunk) {
-                try {
-                    String body = item.rawJson() != null ? item.rawJson() : serialize(item.event());
-                    SendMessageBatchRequestEntry.Builder entryBuilder = SendMessageBatchRequestEntry.builder()
-                            .id(item.batchId())
-                            .messageBody(body);
-                    if (allowDelay && item.delaySeconds() > 0) {
-                        entryBuilder.delaySeconds(Math.min(MAX_SQS_DELAY_SECONDS, item.delaySeconds()));
-                    }
-                    entries.add(entryBuilder.build());
-                    validChunk.add(item);
-                } catch (RuntimeException ex) {
-                    failed.put(item.batchId(), ex);
-                }
-            }
-            if (entries.isEmpty()) {
-                continue;
-            }
+        List<PreparedEntry> prepared = new ArrayList<>(items.size());
+        for (BatchEnqueueItem item : items) {
             try {
-                var response = sqsClient.sendMessageBatch(SendMessageBatchRequest.builder()
-                        .queueUrl(targetQueueUrl)
-                        .entries(entries)
-                        .build());
-                if (response != null) {
-                    if (response.hasSuccessful()) {
-                        response.successful().forEach(s -> succeeded.add(s.id()));
-                    }
-                    if (response.hasFailed()) {
-                        response.failed().forEach(err -> {
-                            int statusCode = Boolean.TRUE.equals(err.senderFault()) ? 400 : 500;
-                            failed.put(err.id(), (SqsException) SqsException.builder()
-                                    .message(err.message())
-                                    .statusCode(statusCode)
-                                    .build());
-                        });
-                    }
+                String body = item.rawJson() != null ? item.rawJson() : serialize(item.event());
+                int utf8Bytes = body.getBytes(StandardCharsets.UTF_8).length;
+                SendMessageBatchRequestEntry.Builder entryBuilder = SendMessageBatchRequestEntry.builder()
+                        .id(item.batchId())
+                        .messageBody(body);
+                if (allowDelay && item.delaySeconds() > 0) {
+                    entryBuilder.delaySeconds(Math.min(MAX_SQS_DELAY_SECONDS, item.delaySeconds()));
                 }
+                prepared.add(new PreparedEntry(item, entryBuilder.build(), utf8Bytes));
             } catch (RuntimeException ex) {
-                for (BatchEnqueueItem item : validChunk) {
-                    failed.put(item.batchId(), ex);
-                }
+                failed.put(item.batchId(), ex);
             }
         }
+        List<PreparedEntry> currentBatch = new ArrayList<>(MAX_SQS_BATCH_SIZE);
+        int currentBytes = 0;
+        for (PreparedEntry pe : prepared) {
+            if (!currentBatch.isEmpty()
+                    && (currentBatch.size() >= MAX_SQS_BATCH_SIZE || currentBytes + pe.utf8Bytes() > maxBatchBytes)) {
+                sendPreparedBatch(targetQueueUrl, currentBatch, succeeded, failed);
+                currentBatch.clear();
+                currentBytes = 0;
+            }
+            currentBatch.add(pe);
+            currentBytes += pe.utf8Bytes();
+        }
+        if (!currentBatch.isEmpty()) {
+            sendPreparedBatch(targetQueueUrl, currentBatch, succeeded, failed);
+        }
+    }
+
+    private void sendPreparedBatch(
+            String targetQueueUrl,
+            List<PreparedEntry> batch,
+            List<String> succeeded,
+            Map<String, RuntimeException> failed) {
+        List<SendMessageBatchRequestEntry> entries = batch.stream().map(PreparedEntry::entry).toList();
+        try {
+            var response = sqsClient.sendMessageBatch(SendMessageBatchRequest.builder()
+                    .queueUrl(targetQueueUrl)
+                    .entries(entries)
+                    .build());
+            if (response != null) {
+                if (response.hasSuccessful()) {
+                    response.successful().forEach(s -> succeeded.add(s.id()));
+                }
+                if (response.hasFailed()) {
+                    response.failed().forEach(err -> {
+                        int statusCode = Boolean.TRUE.equals(err.senderFault()) ? 400 : 500;
+                        failed.put(err.id(), (SqsException) SqsException.builder()
+                                .message(err.message())
+                                .statusCode(statusCode)
+                                .awsErrorDetails(AwsErrorDetails.builder()
+                                        .errorCode(err.code())
+                                        .errorMessage(err.message())
+                                        .serviceName("SQS")
+                                        .build())
+                                .build());
+                    });
+                }
+            }
+        } catch (RuntimeException ex) {
+            if (isBatchRequestTooLong(ex) && batch.size() > 1) {
+                int mid = batch.size() / 2;
+                sendPreparedBatch(targetQueueUrl, batch.subList(0, mid), succeeded, failed);
+                sendPreparedBatch(targetQueueUrl, batch.subList(mid, batch.size()), succeeded, failed);
+                return;
+            }
+            for (PreparedEntry pe : batch) {
+                failed.put(pe.item().batchId(), ex);
+            }
+        }
+    }
+
+    private static boolean isBatchRequestTooLong(RuntimeException ex) {
+        if (ex instanceof BatchRequestTooLongException) {
+            return true;
+        }
+        if (ex instanceof SqsException sqsEx && sqsEx.awsErrorDetails() != null) {
+            String code = sqsEx.awsErrorDetails().errorCode();
+            return "AWS.SimpleQueueService.BatchRequestTooLong".equals(code)
+                    || "BatchRequestTooLong".equals(code);
+        }
+        return false;
     }
 
     @Override
