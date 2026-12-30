@@ -124,6 +124,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
     private final Counter rateLimitedCounter;
     private final Counter circuitOpenCounter;
     private final Timer deliveryTimer;
+    private final Timer endToEndLatencyTimer;
 
     private WebhookDeliveryEngine(Builder b) {
         this.repository = Objects.requireNonNull(b.repository, "repository must not be null");
@@ -167,6 +168,10 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         this.rateLimitedCounter = registry.counter("webhook.delivery.rate_limited");
         this.circuitOpenCounter = registry.counter("webhook.delivery.circuit_open");
         this.deliveryTimer = Timer.builder("webhook.delivery.latency")
+                .publishPercentileHistogram()
+                .register(registry);
+        this.endToEndLatencyTimer = Timer.builder("webhook.delivery.e2e.latency")
+                .description("End-to-end latency from event ingestion or replay start to successful delivery")
                 .publishPercentileHistogram()
                 .register(registry);
         Gauge.builder("webhook.delivery.in_flight", this.inFlightSemaphore,
@@ -549,6 +554,10 @@ public class WebhookDeliveryEngine implements AutoCloseable {
                         return DeliveryResult.expiredLease();
                     }
                     successCounter.increment();
+                    Duration e2eLatency = Duration.between(claimed.generationStartedAt(), clock.instant());
+                    if (!e2eLatency.isNegative()) {
+                        endToEndLatencyTimer.record(e2eLatency);
+                    }
                     circuitBreaker.recordSuccess(endpoint.id());
                     probeCompleted = true;
                     log.debug("Delivered webhook event {} to {} on attempt {}", claimed.eventId(), endpoint.targetUrl(), nextAttemptNumber);

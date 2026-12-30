@@ -681,4 +681,27 @@ class WebhookDeliveryEngineTest {
         );
         engine.close();
     }
+
+    @Test
+    void recordsEndToEndDeliveryLatencyFromGenerationStart() {
+        io.micrometer.core.instrument.simple.SimpleMeterRegistry registry =
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        WebhookDeliveryEngine engine = engineBuilder(
+                repository, queue, (url, body, headers) -> new HttpResponse(200, "ok", null))
+                .meterRegistry(registry)
+                .build();
+
+        WebhookEvent event = new WebhookEvent(
+                "evt-e2e-timer", "ep-1", "order.paid", "{}", Map.of(), 0,
+                DeliveryStatus.PENDING, clock.instant(), null, null
+        );
+        repository.saveEvent(event);
+        clock.advance(Duration.ofMillis(350));
+
+        assertTrue(engine.deliver(event).delivered());
+        var timer = registry.timer("webhook.delivery.e2e.latency");
+        assertEquals(1L, timer.count());
+        assertTrue(timer.totalTime(java.util.concurrent.TimeUnit.MILLISECONDS) >= 350.0);
+        engine.close();
+    }
 }
