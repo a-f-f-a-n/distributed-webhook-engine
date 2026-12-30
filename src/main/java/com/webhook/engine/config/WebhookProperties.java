@@ -136,10 +136,16 @@ public class WebhookProperties {
     public static class Redis {
         @Min(1)
         private int rateLimitLeaseBatchSize = 1;
+        @Min(1)
+        private int fallbackRateDivisor = 2;
 
         public int getRateLimitLeaseBatchSize() { return rateLimitLeaseBatchSize; }
         public void setRateLimitLeaseBatchSize(int rateLimitLeaseBatchSize) {
             this.rateLimitLeaseBatchSize = rateLimitLeaseBatchSize;
+        }
+        public int getFallbackRateDivisor() { return fallbackRateDivisor; }
+        public void setFallbackRateDivisor(int fallbackRateDivisor) {
+            this.fallbackRateDivisor = fallbackRateDivisor;
         }
     }
 }

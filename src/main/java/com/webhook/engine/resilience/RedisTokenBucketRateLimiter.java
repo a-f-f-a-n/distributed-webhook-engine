@@ -1,5 +1,8 @@
 package com.webhook.engine.resilience;
 
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -60,20 +63,37 @@ public class RedisTokenBucketRateLimiter implements RateLimiter {
     private final StringRedisTemplate redisTemplate;
     private final Clock clock;
     private final int leaseBatchSize;
+    private final int fallbackRateDivisor;
+    private final Counter fallbackCounter;
     private final TokenBucketRateLimiter localFallback;
     private final ConcurrentMap<String, LocalLease> localLeases = new ConcurrentHashMap<>();
 
     public RedisTokenBucketRateLimiter(StringRedisTemplate redisTemplate, Clock clock) {
-        this(redisTemplate, clock, 1);
+        this(redisTemplate, clock, 1, 1, new SimpleMeterRegistry());
     }
 
     public RedisTokenBucketRateLimiter(StringRedisTemplate redisTemplate, Clock clock, int leaseBatchSize) {
+        this(redisTemplate, clock, leaseBatchSize, 1, new SimpleMeterRegistry());
+    }
+
+    public RedisTokenBucketRateLimiter(
+            StringRedisTemplate redisTemplate,
+            Clock clock,
+            int leaseBatchSize,
+            int fallbackRateDivisor,
+            MeterRegistry meterRegistry) {
         this.redisTemplate = Objects.requireNonNull(redisTemplate, "redisTemplate must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
+        Objects.requireNonNull(meterRegistry, "meterRegistry must not be null");
         if (leaseBatchSize < 1) {
             throw new IllegalArgumentException("leaseBatchSize must be >= 1");
         }
+        if (fallbackRateDivisor < 1) {
+            throw new IllegalArgumentException("fallbackRateDivisor must be >= 1");
+        }
         this.leaseBatchSize = leaseBatchSize;
+        this.fallbackRateDivisor = fallbackRateDivisor;
+        this.fallbackCounter = Counter.builder("webhook.ratelimit.redis.fallback").register(meterRegistry);
         this.localFallback = new TokenBucketRateLimiter(clock);
     }
 
@@ -148,12 +168,19 @@ public class RedisTokenBucketRateLimiter implements RateLimiter {
             );
             if (granted == null) {
                 log.warn("Redis rate limiter returned null for key {}; falling back to local bucket", key);
-                return localFallback.tryAcquire(key, capacity, refillPerSecond) ? 1 : 0;
+                return fallbackLocal(key, capacity, refillPerSecond);
             }
             return granted.intValue();
         } catch (RuntimeException ex) {
             log.warn("Redis rate limiter error for key {}; falling back to local bucket: {}", key, ex.getMessage());
-            return localFallback.tryAcquire(key, capacity, refillPerSecond) ? 1 : 0;
+            return fallbackLocal(key, capacity, refillPerSecond);
         }
+    }
+
+    private int fallbackLocal(String key, int capacity, double refillPerSecond) {
+        fallbackCounter.increment();
+        int scaledCapacity = Math.max(1, (int) Math.ceil(capacity / (double) fallbackRateDivisor));
+        double scaledRate = Math.max(0.1, refillPerSecond / fallbackRateDivisor);
+        return localFallback.tryAcquire(key, scaledCapacity, scaledRate) ? 1 : 0;
     }
 }

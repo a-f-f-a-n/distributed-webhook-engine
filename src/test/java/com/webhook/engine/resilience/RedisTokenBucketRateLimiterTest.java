@@ -85,4 +85,32 @@ class RedisTokenBucketRateLimiterTest {
         clock.advance(Duration.ofMillis(10));
         assertFalse(observer.tryAcquire(key, 20, 10.0));
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void scalesDownLimitAndIncrementsFallbackCounterDuringRedisOutage() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-07T14:00:00Z"));
+        StringRedisTemplate failingTemplate = org.mockito.Mockito.mock(StringRedisTemplate.class);
+        org.mockito.Mockito.when(failingTemplate.execute(
+                org.mockito.ArgumentMatchers.any(org.springframework.data.redis.core.script.RedisScript.class),
+                org.mockito.ArgumentMatchers.anyList(),
+                org.mockito.ArgumentMatchers.any(Object[].class)))
+                .thenThrow(new RuntimeException("Redis unreachable"));
+
+        io.micrometer.core.instrument.simple.SimpleMeterRegistry registry =
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        RedisTokenBucketRateLimiter limiter =
+                new RedisTokenBucketRateLimiter(failingTemplate, clock, 1, 2, registry);
+
+        // capacity=4, refill=2.0/s with divisor=2 -> scaled capacity=2, scaled refill=1.0/s
+        assertTrue(limiter.tryAcquire("ep-outage", 4, 2.0));
+        assertTrue(limiter.tryAcquire("ep-outage", 4, 2.0));
+        assertFalse(limiter.tryAcquire("ep-outage", 4, 2.0));
+        org.junit.jupiter.api.Assertions.assertEquals(
+                3.0, registry.counter("webhook.ratelimit.redis.fallback").count());
+
+        clock.advance(Duration.ofSeconds(1));
+        assertTrue(limiter.tryAcquire("ep-outage", 4, 2.0));
+        assertFalse(limiter.tryAcquire("ep-outage", 4, 2.0));
+    }
 }

@@ -82,8 +82,18 @@ public class EngineConfig {
 
     @Bean
     @ConditionalOnProperty(prefix = "webhook.redis", name = "enabled", havingValue = "true")
-    public RateLimiter redisRateLimiter(StringRedisTemplate redisTemplate, WebhookProperties props, Clock clock) {
-        return new RedisTokenBucketRateLimiter(redisTemplate, clock, props.getRedis().getRateLimitLeaseBatchSize());
+    public RateLimiter redisRateLimiter(
+            StringRedisTemplate redisTemplate,
+            WebhookProperties props,
+            MeterRegistry meterRegistry,
+            Clock clock) {
+        var redis = props.getRedis();
+        return new RedisTokenBucketRateLimiter(
+                redisTemplate,
+                clock,
+                redis.getRateLimitLeaseBatchSize(),
+                redis.getFallbackRateDivisor(),
+                meterRegistry);
     }
 
     @Bean
