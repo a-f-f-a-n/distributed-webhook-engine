@@ -172,6 +172,28 @@ public class InMemoryWebhookRepositoryAdapter implements WebhookRepositoryPort {
     }
 
     @Override
+    public List<WebhookEvent> findStaleNonTerminalEvents(Instant staleCutoff, int limit) {
+        Objects.requireNonNull(staleCutoff, "staleCutoff must not be null");
+        if (limit <= 0) {
+            return List.of();
+        }
+        return events.values().stream()
+                .filter(e -> e.status() == DeliveryStatus.PENDING || e.status() == DeliveryStatus.RETRY_SCHEDULED)
+                .filter(e -> {
+                    Instant dueAt = e.nextAttemptAt() != null ? e.nextAttemptAt() : e.generationStartedAt();
+                    return !dueAt.isAfter(staleCutoff);
+                })
+                .filter(e -> {
+                    Instant activeLease = deliveryLeases.get(e.eventId());
+                    return activeLease == null || !activeLease.isAfter(staleCutoff);
+                })
+                .sorted(java.util.Comparator.comparing(
+                        e -> e.nextAttemptAt() != null ? e.nextAttemptAt() : e.generationStartedAt()))
+                .limit(limit)
+                .toList();
+    }
+
+    @Override
     public void recordAttempt(DeliveryAttempt attempt) {
         attempts.computeIfAbsent(attempt.eventId(), k -> Collections.synchronizedList(new ArrayList<>()))
                 .add(attempt);

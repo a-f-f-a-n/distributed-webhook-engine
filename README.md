@@ -44,15 +44,16 @@ Instead of firing HTTP requests directly from an API handler (and losing events 
 ## Key Features
 
 ### Reliability
-- **Transactional Outbox (`Flyway V1–V6`):** Idempotency keys, events, delivery attempts, and outbox rows commit atomically, backed by a partial covering index (`WHERE status = 'PENDING'`) and tenant index. Poison outbox rows are isolated individually without blocking healthy rows in the same batch.
-- **Batched Outbox & SQS Pipeline:** `OutboxPublisher` forwards raw JSON directly via `SendMessageBatch`, batches `markSentBatch` updates, and drains up to 10 rounds per tick. `WebhookDeliveryEngine` uses multi-page polling, batched `acknowledgeBatch` deletes, and zero-DB-write SQS `ChangeMessageVisibility` rescheduling when rate-limited or circuit-open.
+- **Transactional Outbox (`Flyway V1–V7`):** Idempotency keys, events, delivery attempts, and outbox rows commit atomically, backed by a partial covering index (`WHERE status = 'PENDING'`), tenant index, and reconciliation index. Poison outbox rows are isolated individually without blocking healthy rows in the same batch.
+- **Automated Stuck-Event Reconciliation:** `EventReconciler` periodically sweeps overdue `PENDING` / `RETRY_SCHEDULED` events that have no active lease or `PENDING` / `FAILED` outbox row, dead-lettering expired events and atomically re-enqueueing stranded ones.
+- **Batched Outbox & SQS Pipeline:** `OutboxPublisher` forwards raw JSON directly via UTF-8 byte-budgeted `SendMessageBatch` (with split fallback on `BatchRequestTooLongException`), retries transient SQS `4xx` errors (`KmsThrottled`, `RequestThrottled`), batches `markSentBatch` updates, and drains up to 10 rounds per tick. `WebhookDeliveryEngine` uses multi-page polling, batched `acknowledgeBatch` deletes, and zero-DB-write SQS `ChangeMessageVisibility` rescheduling when rate-limited or circuit-open.
 - **Deferred Queue Ack & Lease Fencing:** SQS messages are deleted only after a durable outcome is written to PostgreSQL. Expired workers lose by `version` mismatch instead of overwriting newer state.
 - **Smart Retries & DLQ Replay:** Retries `5xx`, `408`, `429`, and network errors using full-jitter exponential backoff. Permanent `4xx` responses and unrecoverable crypto errors go straight to the Dead Letter Queue (DLQ) and can be replayed by tenant or endpoint.
 
 ### Scale & Isolation
 - **Java 21 Virtual Threads & Adaptive Concurrency:** Bounded concurrency (`32` global) with per-endpoint **TCP Vegas** delay-based concurrency (`2–16`, starting at `8`) and client-side `429` AIMD pacing inside `AdaptiveEndpointController`.
-- **Lock-Free GCRA Rate Limiting:** Uses single-scalar **GCRA** (Generic Cell Rate Algorithm) locally via `AtomicLong` CAS and globally in Redis via an atomic single-key Lua script (with optional local batch token leasing via `webhook.redis.rate-limit-lease-batch-size`).
-- **SIEVE-Bounded Caches & Circuit Breakers:** Endpoint metadata (with lazily cached decrypted `SecretKeySpec`), rate-limit states, and sliding-window circuit breakers (`CLOSED → OPEN → HALF_OPEN`) use a lock-free-hit **SIEVE** cache.
+- **Lock-Free GCRA Rate Limiting:** Uses single-scalar **GCRA** (Generic Cell Rate Algorithm) locally via `AtomicLong` CAS and globally in Redis via an atomic single-key Lua script (`500ms` timeout, optional local batch token leasing via `webhook.redis.rate-limit-lease-batch-size`, scaled local fallback via `webhook.redis.fallback-rate-divisor`, and `webhook.ratelimit.redis.fallback` metric).
+- **SIEVE-Bounded Caches & Circuit Breakers:** Endpoint metadata (with lazily cached decrypted `SecretKeySpec` and Redis Pub/Sub cross-instance invalidation on updates), rate-limit states, and sliding-window circuit breakers (`CLOSED → OPEN → HALF_OPEN`) use a lock-free-hit **SIEVE** cache.
 
 ### Security
 - **Tenant Isolation & `O(1)` Auth:** Random-peppered HMAC-SHA256 `X-Api-Key` index lookup plus constant-time equality verification, server-derived `tenantId`, and strict ownership checks on every endpoint.

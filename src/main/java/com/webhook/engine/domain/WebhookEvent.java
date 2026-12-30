@@ -113,6 +113,15 @@ public record WebhookEvent(
         );
     }
 
+    public WebhookEvent withReconcile(Instant reconciledAt) {
+        Objects.requireNonNull(reconciledAt, "reconciledAt must not be null");
+        return new WebhookEvent(
+                eventId, endpointId, eventType, payload, headers,
+                attemptCount, replayGeneration, version + 1,
+                status, createdAt, generationStartedAt, reconciledAt, lastError
+        );
+    }
+
     @Override
     public String toString() {
         return "WebhookEvent[eventId=" + eventId

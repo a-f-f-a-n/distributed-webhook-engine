@@ -72,6 +72,10 @@ public interface WebhookRepositoryPort {
 
     List<WebhookEvent> findDeadLettersForTenant(String tenantId, String endpointIdFilter, int limit);
 
+    default List<WebhookEvent> findStaleNonTerminalEvents(Instant staleCutoff, int limit) {
+        return List.of();
+    }
+
     void recordAttempt(DeliveryAttempt attempt);
 
     List<DeliveryAttempt> findAttemptsByEventId(String eventId);

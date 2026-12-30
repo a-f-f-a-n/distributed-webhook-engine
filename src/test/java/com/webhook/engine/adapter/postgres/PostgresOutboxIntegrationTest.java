@@ -218,4 +218,87 @@ class PostgresOutboxIntegrationTest {
         assertEquals(0, adapter.markSentBatch(ids, "stale-token"));
         assertEquals(2, adapter.markSentBatch(ids, batchToken));
     }
+
+    @Test
+    void reconcilesStaleNonTerminalEventsOnlyWhenNoPendingOrFailedOutboxExists() {
+        Instant base = clock.instant();
+        WebhookEndpoint ep = new WebhookEndpoint(
+                "pg-ep-rec", "tenant-rec", "https://example.com/rec", "enc:v1:secret",
+                true, 10, 20, base
+        );
+        adapter.saveEndpoint(ep);
+
+        // Drain any earlier pending outbox rows from other tests so claims stay isolated
+        for (var leftover : adapter.claimBatch(100, Duration.ofSeconds(30))) {
+            adapter.markSent(leftover.id(), leftover.leaseToken());
+        }
+
+        // Event A: PENDING with PENDING outbox row -> excluded
+        WebhookEvent evtPendingOutbox = new WebhookEvent(
+                "pg-rec-pending-ob", "pg-ep-rec", "order.created", "{}", Map.of(), 0,
+                DeliveryStatus.PENDING, base, null, null);
+        adapter.saveEvent(evtPendingOutbox);
+        adapter.append(Destination.MAIN, 0, evtPendingOutbox);
+
+        // Event B: PENDING with FAILED outbox row -> excluded
+        WebhookEvent evtFailedOutbox = new WebhookEvent(
+                "pg-rec-failed-ob", "pg-ep-rec", "order.created", "{}", Map.of(), 0,
+                DeliveryStatus.PENDING, base, null, null);
+        adapter.saveEvent(evtFailedOutbox);
+        adapter.append(Destination.MAIN, 0, evtFailedOutbox);
+        var failedRow = adapter.claimBatch(20, Duration.ofSeconds(30)).stream()
+                .filter(e -> "pg-rec-failed-ob".equals(e.eventId()))
+                .findFirst().orElseThrow();
+        assertTrue(adapter.markDead(failedRow.id(), failedRow.leaseToken()));
+
+        // Event C: PENDING with SENT outbox row, past staleAfter -> RECONCILED
+        WebhookEvent evtStranded = new WebhookEvent(
+                "pg-rec-stranded", "pg-ep-rec", "order.created", "{}", Map.of(), 0,
+                DeliveryStatus.PENDING, base, null, null);
+        adapter.saveEvent(evtStranded);
+        adapter.append(Destination.MAIN, 0, evtStranded);
+        var sentRowC = adapter.claimBatch(20, Duration.ofSeconds(30)).stream()
+                .filter(e -> "pg-rec-stranded".equals(e.eventId()))
+                .findFirst().orElseThrow();
+        assertTrue(adapter.markSent(sentRowC.id(), sentRowC.leaseToken()));
+
+        // Event D: PENDING with SENT outbox row, past staleAfter, BUT active lease -> excluded
+        WebhookEvent evtLeased = new WebhookEvent(
+                "pg-rec-leased", "pg-ep-rec", "order.created", "{}", Map.of(), 0,
+                DeliveryStatus.PENDING, base, null, null);
+        adapter.saveEvent(evtLeased);
+        adapter.append(Destination.MAIN, 0, evtLeased);
+        var sentRowD = adapter.claimBatch(20, Duration.ofSeconds(30)).stream()
+                .filter(e -> "pg-rec-leased".equals(e.eventId()))
+                .findFirst().orElseThrow();
+        assertTrue(adapter.markSent(sentRowD.id(), sentRowD.leaseToken()));
+
+        // Event E: RETRY_SCHEDULED with SENT outbox row, future next_attempt_at -> excluded
+        WebhookEvent evtFutureRetry = new WebhookEvent(
+                "pg-rec-future", "pg-ep-rec", "order.created", "{}", Map.of(), 1,
+                DeliveryStatus.RETRY_SCHEDULED, base, base.plus(Duration.ofMinutes(20)), "HTTP 503");
+        adapter.saveEvent(evtFutureRetry);
+        adapter.append(Destination.MAIN, 0, evtFutureRetry);
+        var sentRowE = adapter.claimBatch(20, Duration.ofSeconds(30)).stream()
+                .filter(e -> "pg-rec-future".equals(e.eventId()))
+                .findFirst().orElseThrow();
+        assertTrue(adapter.markSent(sentRowE.id(), sentRowE.leaseToken()));
+
+        // Advance clock 6m past staleAfter (5m) and lease Event D into the future
+        clock.advance(Duration.ofMinutes(6));
+        assertTrue(adapter.tryClaimForDelivery(evtLeased, clock.instant(), clock.instant().plusSeconds(60)).isPresent());
+
+        var registry = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        var reconciler = new com.webhook.engine.service.EventReconciler(
+                adapter, adapter, Duration.ofMinutes(5), Duration.ofHours(24), 100, registry, clock);
+
+        var staleIds = adapter.findStaleNonTerminalEvents(clock.instant().minus(Duration.ofMinutes(5)), 100).stream()
+                .map(WebhookEvent::eventId)
+                .toList();
+        assertEquals(java.util.List.of("pg-rec-stranded"), staleIds);
+
+        assertEquals(1, reconciler.reconcileStuckEvents());
+        assertEquals(1L, adapter.findEventById("pg-rec-stranded").orElseThrow().version());
+        assertEquals(0, reconciler.reconcileStuckEvents());
+    }
 }

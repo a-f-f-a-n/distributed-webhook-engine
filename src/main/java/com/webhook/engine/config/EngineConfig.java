@@ -21,6 +21,7 @@ import com.webhook.engine.security.ApiKeyAuthFilter;
 import com.webhook.engine.security.HmacSigner;
 import com.webhook.engine.security.SecretEncryptor;
 import com.webhook.engine.security.UrlValidator;
+import com.webhook.engine.service.EventReconciler;
 import com.webhook.engine.service.OutboxPublisher;
 import com.webhook.engine.service.WebhookDeliveryEngine;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -274,5 +275,25 @@ public class EngineConfig {
                 RedisEndpointCacheInvalidator.listenerFor(deliveryEngine::invalidateEndpointCache),
                 ChannelTopic.of(RedisEndpointCacheInvalidator.INVALIDATION_CHANNEL));
         return container;
+    }
+
+    @Bean
+    public EventReconciler eventReconciler(
+            WebhookRepositoryPort repository,
+            OutboxPort outbox,
+            MeterRegistry meterRegistry,
+            WebhookProperties props,
+            Clock clock) {
+        var r = props.getReconciler();
+        var e = props.getEngine();
+        return new EventReconciler(
+                repository,
+                outbox,
+                Duration.ofSeconds(r.getStaleAfterSeconds()),
+                Duration.ofHours(e.getMaxEventAgeHours()),
+                r.getBatchSize(),
+                meterRegistry,
+                clock
+        );
     }
 }

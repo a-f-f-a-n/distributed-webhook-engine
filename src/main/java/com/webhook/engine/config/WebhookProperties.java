@@ -24,6 +24,8 @@ public class WebhookProperties {
     private Security security = new Security();
     @Valid @NotNull
     private Redis redis = new Redis();
+    @Valid @NotNull
+    private Reconciler reconciler = new Reconciler();
 
     public Engine getEngine() { return engine; }
     public void setEngine(Engine engine) { this.engine = engine != null ? engine : new Engine(); }
@@ -33,6 +35,8 @@ public class WebhookProperties {
     public void setSecurity(Security security) { this.security = security != null ? security : new Security(); }
     public Redis getRedis() { return redis; }
     public void setRedis(Redis redis) { this.redis = redis != null ? redis : new Redis(); }
+    public Reconciler getReconciler() { return reconciler; }
+    public void setReconciler(Reconciler reconciler) { this.reconciler = reconciler != null ? reconciler : new Reconciler(); }
 
     public static class Engine {
         @Min(1)
@@ -147,5 +151,17 @@ public class WebhookProperties {
         public void setFallbackRateDivisor(int fallbackRateDivisor) {
             this.fallbackRateDivisor = fallbackRateDivisor;
         }
+    }
+
+    public static class Reconciler {
+        @Min(1)
+        private long staleAfterSeconds = 300;
+        @Min(1)
+        private int batchSize = 100;
+
+        public long getStaleAfterSeconds() { return staleAfterSeconds; }
+        public void setStaleAfterSeconds(long staleAfterSeconds) { this.staleAfterSeconds = staleAfterSeconds; }
+        public int getBatchSize() { return batchSize; }
+        public void setBatchSize(int batchSize) { this.batchSize = batchSize; }
     }
 }

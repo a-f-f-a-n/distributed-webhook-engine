@@ -288,6 +288,37 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
     }
 
     @Override
+    public List<WebhookEvent> findStaleNonTerminalEvents(Instant staleCutoff, int limit) {
+        Objects.requireNonNull(staleCutoff, "staleCutoff must not be null");
+        if (limit <= 0) {
+            return List.of();
+        }
+        Timestamp cutoffTs = Timestamp.from(staleCutoff);
+        return jdbc.query(
+                """
+                SELECT e.event_id, e.endpoint_id, e.event_type, e.payload, e.headers_json,
+                       e.attempt_count, e.replay_generation, e.version, e.status,
+                       e.created_at, e.generation_started_at, e.next_attempt_at, e.last_error
+                FROM webhook_events e
+                WHERE e.status IN ('PENDING', 'RETRY_SCHEDULED')
+                  AND COALESCE(e.next_attempt_at, e.generation_started_at, e.created_at) <= ?
+                  AND (e.delivery_lease_until IS NULL OR e.delivery_lease_until <= ?)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM webhook_outbox o
+                      WHERE o.event_id = e.event_id
+                        AND o.status IN ('PENDING', 'FAILED')
+                  )
+                ORDER BY COALESCE(e.next_attempt_at, e.generation_started_at, e.created_at) ASC
+                LIMIT ?
+                """,
+                eventMapper(),
+                cutoffTs,
+                cutoffTs,
+                limit
+        );
+    }
+
+    @Override
     public void recordAttempt(DeliveryAttempt attempt) {
         jdbc.update("""
                 INSERT INTO webhook_delivery_attempts
