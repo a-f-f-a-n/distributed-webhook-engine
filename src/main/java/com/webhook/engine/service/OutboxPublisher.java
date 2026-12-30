@@ -24,6 +24,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Bounded, retryable outbox publisher that forwards durable outbox records to SQS/queue
@@ -36,6 +37,15 @@ public class OutboxPublisher {
     private static final Duration SENT_OUTBOX_RETENTION = Duration.ofHours(24);
     private static final int DEFAULT_MAX_OUTBOX_ATTEMPTS = 10;
     private static final int PROD_MAX_OUTBOX_ATTEMPTS = 120;
+    private static final Set<String> NON_RETRYABLE_SQS_ERROR_CODES = Set.of(
+            "InvalidMessageContents",
+            "AWS.SimpleQueueService.InvalidMessageContents",
+            "MessageTooLong",
+            "AWS.SimpleQueueService.MessageTooLong",
+            "InvalidParameterValue",
+            "InvalidAttributeValue",
+            "InvalidAttributeName"
+    );
     static final int BATCH_SIZE = 50;
     private static final int MAX_BATCHES_PER_TICK = 10;
     private static final ObjectMapper DEFAULT_MAPPER = new ObjectMapper().registerModule(new JavaTimeModule());
@@ -131,8 +141,7 @@ public class OutboxPublisher {
                         continue;
                     }
                     RuntimeException ex = failure.getValue();
-                    boolean nonRetryableSqs = ex instanceof SqsException sqsEx
-                            && sqsEx.statusCode() >= 400 && sqsEx.statusCode() < 500;
+                    boolean nonRetryableSqs = isNonRetryableSqsError(ex);
                     if (nonRetryableSqs || entry.attempts() + 1 >= maxAttempts) {
                         if (outbox.markDead(entry.id(), entry.leaseToken())) {
                             log.error("Outbox entry {} (eventId={}) marked FAILED (nonRetryable={}, attempts={})",
@@ -152,6 +161,17 @@ public class OutboxPublisher {
             }
         }
         return totalPublished;
+    }
+
+    static boolean isNonRetryableSqsError(RuntimeException ex) {
+        if (!(ex instanceof SqsException sqsEx)) {
+            return false;
+        }
+        if (sqsEx.isThrottlingException() || sqsEx.isClockSkewException() || sqsEx.isRetryableException()) {
+            return false;
+        }
+        String errorCode = sqsEx.awsErrorDetails() != null ? sqsEx.awsErrorDetails().errorCode() : null;
+        return errorCode != null && NON_RETRYABLE_SQS_ERROR_CODES.contains(errorCode);
     }
 
     @Scheduled(fixedDelayString = "${webhook.outbox.cleanup-interval-ms:3600000}")

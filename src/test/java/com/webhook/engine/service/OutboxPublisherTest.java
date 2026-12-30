@@ -152,4 +152,97 @@ class OutboxPublisherTest {
         assertEquals(0, outbox.pendingCount());
         assertEquals(60, queue.poll(100).size());
     }
+
+    @Test
+    void retriesTransientSqs4xxErrorsAndDeadLettersPermanentPayloadErrors() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-03T12:00:00Z"));
+        InMemoryOutboxAdapter transientOutbox = new InMemoryOutboxAdapter(clock);
+        InMemoryWebhookQueueAdapter delegateQueue = new InMemoryWebhookQueueAdapter(clock);
+        AtomicBoolean failTransient = new AtomicBoolean(true);
+
+        WebhookQueuePort transientErrorQueue = new WebhookQueuePort() {
+            @Override public void enqueue(WebhookEvent event) { delegateQueue.enqueue(event); }
+            @Override public void enqueueDelayed(WebhookEvent event, Duration delay) { delegateQueue.enqueueDelayed(event, delay); }
+            @Override public void enqueueDeadLetter(WebhookEvent event) { delegateQueue.enqueueDeadLetter(event); }
+            @Override public List<QueueMessage> poll(int maxMessages) { return delegateQueue.poll(maxMessages); }
+            @Override public void acknowledge(String receiptHandle) { delegateQueue.acknowledge(receiptHandle); }
+            @Override public BatchEnqueueResult enqueueBatch(List<BatchEnqueueItem> items) {
+                if (!failTransient.get()) {
+                    return WebhookQueuePort.super.enqueueBatch(items);
+                }
+                Map<String, RuntimeException> failed = new java.util.LinkedHashMap<>();
+                for (BatchEnqueueItem item : items) {
+                    boolean kms = item.event().eventId().equals("evt-kms");
+                    failed.put(item.batchId(), (software.amazon.awssdk.services.sqs.model.SqsException)
+                            software.amazon.awssdk.services.sqs.model.SqsException.builder()
+                                    .statusCode(kms ? 400 : 403)
+                                    .message(kms ? "KMS throttled" : "Request throttled")
+                                    .awsErrorDetails(software.amazon.awssdk.awscore.exception.AwsErrorDetails.builder()
+                                            .errorCode(kms ? "KmsThrottled" : "RequestThrottled")
+                                            .errorMessage(kms ? "KMS throttled" : "Request throttled")
+                                            .serviceName("SQS")
+                                            .build())
+                                    .build());
+                }
+                return new BatchEnqueueResult(List.of(), failed);
+            }
+        };
+
+        transientOutbox.append(Destination.MAIN, 0, new WebhookEvent(
+                "evt-kms", "ep-1", "ping", "{}", Map.of(), 0,
+                DeliveryStatus.PENDING, clock.instant(), null, null));
+        transientOutbox.append(Destination.MAIN, 0, new WebhookEvent(
+                "evt-throttled", "ep-1", "ping", "{}", Map.of(), 0,
+                DeliveryStatus.PENDING, clock.instant(), null, null));
+
+        OutboxPublisher transientPublisher = new OutboxPublisher(transientOutbox, transientErrorQueue, clock);
+        assertEquals(0, transientPublisher.publishPendingBatch());
+        assertEquals(0L, transientOutbox.countByStatus("FAILED"));
+        assertEquals(2, transientOutbox.pendingCount());
+
+        failTransient.set(false);
+        clock.advance(Duration.ofSeconds(2));
+        assertEquals(2, transientPublisher.publishPendingBatch());
+        assertEquals(0, transientOutbox.pendingCount());
+        assertEquals(2, delegateQueue.poll(10).size());
+
+        InMemoryOutboxAdapter permanentOutbox = new InMemoryOutboxAdapter(clock);
+        WebhookQueuePort permanentErrorQueue = new WebhookQueuePort() {
+            @Override public void enqueue(WebhookEvent event) {}
+            @Override public void enqueueDelayed(WebhookEvent event, Duration delay) {}
+            @Override public void enqueueDeadLetter(WebhookEvent event) {}
+            @Override public List<QueueMessage> poll(int maxMessages) { return List.of(); }
+            @Override public void acknowledge(String receiptHandle) {}
+            @Override public BatchEnqueueResult enqueueBatch(List<BatchEnqueueItem> items) {
+                Map<String, RuntimeException> failed = new java.util.LinkedHashMap<>();
+                for (BatchEnqueueItem item : items) {
+                    String code = item.event().eventId().equals("evt-invalid")
+                            ? "InvalidMessageContents" : "MessageTooLong";
+                    failed.put(item.batchId(), (software.amazon.awssdk.services.sqs.model.SqsException)
+                            software.amazon.awssdk.services.sqs.model.SqsException.builder()
+                                    .statusCode(400)
+                                    .message(code)
+                                    .awsErrorDetails(software.amazon.awssdk.awscore.exception.AwsErrorDetails.builder()
+                                            .errorCode(code)
+                                            .errorMessage(code)
+                                            .serviceName("SQS")
+                                            .build())
+                                    .build());
+                }
+                return new BatchEnqueueResult(List.of(), failed);
+            }
+        };
+
+        permanentOutbox.append(Destination.MAIN, 0, new WebhookEvent(
+                "evt-invalid", "ep-1", "ping", "{}", Map.of(), 0,
+                DeliveryStatus.PENDING, clock.instant(), null, null));
+        permanentOutbox.append(Destination.MAIN, 0, new WebhookEvent(
+                "evt-too-long", "ep-1", "ping", "{}", Map.of(), 0,
+                DeliveryStatus.PENDING, clock.instant(), null, null));
+
+        OutboxPublisher permanentPublisher = new OutboxPublisher(permanentOutbox, permanentErrorQueue, clock);
+        assertEquals(0, permanentPublisher.publishPendingBatch());
+        assertEquals(2L, permanentOutbox.countByStatus("FAILED"));
+        assertEquals(0, permanentOutbox.pendingCount());
+    }
 }
