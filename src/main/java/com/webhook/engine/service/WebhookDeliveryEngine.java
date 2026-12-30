@@ -37,6 +37,7 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
@@ -93,6 +94,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
     private final Duration maxEventAge;
     private final Clock clock;
     private static final byte[] COLON = new byte[]{':'};
+    private static final byte[] EQUALS = new byte[]{'='};
     private static final byte[] PIPE = new byte[]{'|'};
     private static final ThreadLocal<MessageDigest> THREAD_LOCAL_SHA256 = ThreadLocal.withInitial(() -> {
         try {
@@ -243,7 +245,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         WebhookEndpoint endpoint = resolveEndpoint(event.endpointId())
                 .orElseThrow(() -> new IllegalArgumentException("Unknown endpoint: " + event.endpointId()));
         String fingerprint = (idempotencyKey != null && !idempotencyKey.isBlank())
-                ? computeFingerprint(event.endpointId(), event.eventType(), event.payload())
+                ? computeFingerprint(event.endpointId(), event.eventType(), event.payload(), event.headers())
                 : "";
         IdempotencyStorePort.AcquireResult result = repository.ingestAtomically(
                 event, endpoint.tenantId(), idempotencyKey, fingerprint, IDEMPOTENCY_TTL,
@@ -654,7 +656,11 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         return true;
     }
 
-    static String computeFingerprint(String endpointId, String eventType, String payload) {
+    static String computeFingerprint(
+            String endpointId,
+            String eventType,
+            String payload,
+            Map<String, String> headers) {
         MessageDigest digest = THREAD_LOCAL_SHA256.get();
         digest.reset();
         updateLengthPrefixed(digest, endpointId);
@@ -662,13 +668,29 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         updateLengthPrefixed(digest, eventType);
         digest.update(PIPE);
         updateLengthPrefixed(digest, payload);
+        digest.update(PIPE);
+        if (headers != null && !headers.isEmpty()) {
+            List<Map.Entry<String, String>> sorted = new ArrayList<>(headers.entrySet());
+            sorted.sort(Map.Entry.<String, String>comparingByKey()
+                    .thenComparing(Map.Entry.comparingByValue()));
+            digest.update(Integer.toString(sorted.size()).getBytes(StandardCharsets.UTF_8));
+            for (Map.Entry<String, String> entry : sorted) {
+                digest.update(PIPE);
+                updateLengthPrefixed(digest, entry.getKey());
+                digest.update(EQUALS);
+                updateLengthPrefixed(digest, entry.getValue());
+            }
+        } else {
+            digest.update((byte) '0');
+        }
         return HexFormat.of().formatHex(digest.digest());
     }
 
     private static void updateLengthPrefixed(MessageDigest digest, String value) {
-        digest.update(Integer.toString(value.length()).getBytes(StandardCharsets.UTF_8));
+        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+        digest.update(Integer.toString(bytes.length).getBytes(StandardCharsets.UTF_8));
         digest.update(COLON);
-        digest.update(value.getBytes(StandardCharsets.UTF_8));
+        digest.update(bytes);
     }
 
     public void invalidateEndpointCache(String endpointId) {

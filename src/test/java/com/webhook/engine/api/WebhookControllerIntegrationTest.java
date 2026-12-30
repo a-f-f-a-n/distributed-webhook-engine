@@ -192,6 +192,22 @@ class WebhookControllerIntegrationTest {
                         .content(conflictingJson))
                 .andExpect(status().isConflict());
 
+        // Same Idempotency-Key + same payload + different custom header -> 409 Conflict
+        String conflictingHeadersJson = """
+                {
+                  "endpointId": "%s",
+                  "eventType": "customer.updated",
+                  "payload": "{\\"customerId\\":\\"cus_123\\"}",
+                  "headers": {"X-Source": "different"}
+                }
+                """.formatted(endpointId);
+        mockMvc.perform(post("/api/v1/webhooks/dispatch")
+                        .header("X-Api-Key", "dev-api-key")
+                        .header("Idempotency-Key", "req-idem-123")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(conflictingHeadersJson))
+                .andExpect(status().isConflict());
+
         mockMvc.perform(post("/api/v1/dlq/replay")
                         .header("X-Api-Key", "dev-api-key"))
                 .andExpect(status().isOk());

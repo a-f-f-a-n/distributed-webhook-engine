@@ -637,4 +637,48 @@ class WebhookDeliveryEngineTest {
         assertEquals(1, decryptCalls.get());
         engine.close();
     }
+
+    @Test
+    void idempotencyFingerprintIncludesCustomHeadersRegardlessOfOrder() {
+        WebhookDeliveryEngine engine = engineBuilder(
+                repository, queue, (url, body, headers) -> new HttpResponse(200, "ok", null))
+                .build();
+
+        Map<String, String> headersAB = new java.util.LinkedHashMap<>();
+        headersAB.put("X-A", "1");
+        headersAB.put("X-B", "2");
+        WebhookEvent original = new WebhookEvent(
+                "evt-hdr-orig", "ep-1", "order.paid", "{\"amount\":10}",
+                headersAB, 0, DeliveryStatus.PENDING, clock.instant(), null, null
+        );
+        assertEquals("evt-hdr-orig", engine.submit(original, "idem-hdr-1").eventId());
+
+        Map<String, String> headersBA = new java.util.LinkedHashMap<>();
+        headersBA.put("X-B", "2");
+        headersBA.put("X-A", "1");
+        WebhookEvent reorderedReplay = new WebhookEvent(
+                "evt-hdr-replay", "ep-1", "order.paid", "{\"amount\":10}",
+                headersBA, 0, DeliveryStatus.PENDING, clock.instant(), null, null
+        );
+        assertEquals("evt-hdr-orig", engine.submit(reorderedReplay, "idem-hdr-1").eventId());
+
+        WebhookEvent changedHeader = new WebhookEvent(
+                "evt-hdr-changed", "ep-1", "order.paid", "{\"amount\":10}",
+                Map.of("X-A", "1", "X-B", "999"), 0, DeliveryStatus.PENDING, clock.instant(), null, null
+        );
+        org.junit.jupiter.api.Assertions.assertThrows(
+                DuplicateEventException.class,
+                () -> engine.submit(changedHeader, "idem-hdr-1")
+        );
+
+        WebhookEvent emptyHeaders = new WebhookEvent(
+                "evt-hdr-empty", "ep-1", "order.paid", "{\"amount\":10}",
+                Map.of(), 0, DeliveryStatus.PENDING, clock.instant(), null, null
+        );
+        org.junit.jupiter.api.Assertions.assertThrows(
+                DuplicateEventException.class,
+                () -> engine.submit(emptyHeaders, "idem-hdr-1")
+        );
+        engine.close();
+    }
 }
