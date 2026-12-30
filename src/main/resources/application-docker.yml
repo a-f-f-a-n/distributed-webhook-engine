@@ -6,7 +6,7 @@ spring:
     username: webhook
     password: webhook
     hikari:
-      maximum-pool-size: 32
+      maximum-pool-size: 16
       minimum-idle: 8
 
 webhook:

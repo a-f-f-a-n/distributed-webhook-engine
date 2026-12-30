@@ -27,10 +27,13 @@ public final class AdaptiveEndpointController {
     private static final double MIN_RATE_SCALE = 0.1;
     private static final double RATE_DECREASE_FACTOR = 0.5;
     private static final double RATE_RECOVERY_STEP = 0.1;
+    private static final double DEFAULT_RTT_EWMA_ALPHA = 0.2;
 
     private final int initialLimit;
     private final int minLimit;
     private final int maxLimit;
+    private final boolean adaptiveEnabled;
+    private final double rttEwmaAlpha;
     private final SieveCache<String, EndpointState> states = new SieveCache<>(MAX_TRACKED_ENDPOINTS);
     private final Counter slotRejectedCounter;
     private final Counter vegasIncreaseCounter;
@@ -38,17 +41,32 @@ public final class AdaptiveEndpointController {
     private final Counter vegasDecreaseFailureCounter;
 
     public AdaptiveEndpointController(int initialLimit, int minLimit, int maxLimit) {
-        this(initialLimit, minLimit, maxLimit, new SimpleMeterRegistry());
+        this(initialLimit, minLimit, maxLimit, true, DEFAULT_RTT_EWMA_ALPHA, new SimpleMeterRegistry());
     }
 
     public AdaptiveEndpointController(int initialLimit, int minLimit, int maxLimit, MeterRegistry meterRegistry) {
+        this(initialLimit, minLimit, maxLimit, true, DEFAULT_RTT_EWMA_ALPHA, meterRegistry);
+    }
+
+    public AdaptiveEndpointController(
+            int initialLimit,
+            int minLimit,
+            int maxLimit,
+            boolean adaptiveEnabled,
+            double rttEwmaAlpha,
+            MeterRegistry meterRegistry) {
         if (minLimit <= 0 || initialLimit < minLimit || maxLimit < initialLimit) {
             throw new IllegalArgumentException("Expected 0 < minLimit <= initialLimit <= maxLimit");
+        }
+        if (!(rttEwmaAlpha > 0.0 && rttEwmaAlpha <= 1.0)) {
+            throw new IllegalArgumentException("rttEwmaAlpha must be in (0.0, 1.0]");
         }
         Objects.requireNonNull(meterRegistry, "meterRegistry must not be null");
         this.initialLimit = initialLimit;
         this.minLimit = minLimit;
         this.maxLimit = maxLimit;
+        this.adaptiveEnabled = adaptiveEnabled;
+        this.rttEwmaAlpha = rttEwmaAlpha;
         this.slotRejectedCounter = Counter.builder("webhook.delivery.endpoint_slot.rejected")
                 .register(meterRegistry);
         this.vegasIncreaseCounter = Counter.builder("webhook.delivery.vegas.increase")
@@ -88,6 +106,9 @@ public final class AdaptiveEndpointController {
     }
 
     public void recordLatency(String endpointId, long rttNanos, boolean droppedOrTimeout) {
+        if (!adaptiveEnabled) {
+            return;
+        }
         EndpointState state = getState(endpointId);
         long safeRtt = Math.max(1L, rttNanos);
         state.lock.lock();
@@ -107,7 +128,12 @@ public final class AdaptiveEndpointController {
                 state.minRttNanos = Math.min(safeRtt, Math.round(state.minRttNanos * MIN_RTT_DECAY_FACTOR));
                 state.samplesSinceDecay = 0;
             }
-            double queueSize = limit * (1.0 - (double) state.minRttNanos / Math.max(state.minRttNanos, safeRtt));
+            if (state.smoothedRttNanos == 0.0) {
+                state.smoothedRttNanos = safeRtt;
+            } else {
+                state.smoothedRttNanos = rttEwmaAlpha * safeRtt + (1.0 - rttEwmaAlpha) * state.smoothedRttNanos;
+            }
+            double queueSize = limit * (1.0 - (double) state.minRttNanos / Math.max(state.minRttNanos, state.smoothedRttNanos));
             if (queueSize > BETA) {
                 if (limit > minLimit) {
                     state.concurrencyLimit = limit - 1;
@@ -192,6 +218,7 @@ public final class AdaptiveEndpointController {
         final ReentrantLock lock = new ReentrantLock();
         volatile int concurrencyLimit;
         long minRttNanos = Long.MAX_VALUE;
+        double smoothedRttNanos = 0.0;
         int samplesSinceDecay;
         volatile double rateScale = 1.0;
 

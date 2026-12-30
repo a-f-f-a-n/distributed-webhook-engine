@@ -234,6 +234,13 @@ public class EngineConfig {
             Clock clock) {
         var e = props.getEngine();
         long leaseSeconds = Math.max(30L, (e.getHttpConnectTimeoutMs() + e.getHttpRequestTimeoutMs()) / 1000L + 15L);
+        var endpointController = new com.webhook.engine.resilience.AdaptiveEndpointController(
+                e.getPerEndpointInitialConcurrency(),
+                e.getPerEndpointMinConcurrency(),
+                e.getPerEndpointMaxConcurrency(),
+                e.isAdaptiveConcurrencyEnabled(),
+                e.getVegasRttEwmaAlpha(),
+                meterRegistry);
         return WebhookDeliveryEngine.builder(repository, queue, httpClient)
                 .hmacSigner(hmacSigner)
                 .rateLimiter(rateLimiter)
@@ -244,6 +251,7 @@ public class EngineConfig {
                 .outbox(outbox)
                 .secretEncryptor(secretEncryptor)
                 .meterRegistry(meterRegistry)
+                .endpointController(endpointController)
                 .maxAttempts(e.getMaxAttempts())
                 .maxInFlightDeliveries(e.getMaxInFlightDeliveries())
                 .deliveryLeaseDuration(Duration.ofSeconds(leaseSeconds))

@@ -97,4 +97,34 @@ class AdaptiveEndpointControllerTest {
         assertEquals(8.0, controller.minObservedConcurrencyLimit(), 1e-6);
         assertEquals(8.0, controller.avgObservedConcurrencyLimit(), 1e-6);
     }
+
+    @Test
+    void smoothsSingleTransientRttSpikeWithEwmaAndHonorsFixedConcurrencyMode() {
+        var registry = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        AdaptiveEndpointController ewma = new AdaptiveEndpointController(8, 2, 16, true, 0.2, registry);
+        ewma.recordLatency("ep-ewma", 10_000_000L, false);
+        // Single transient 30ms spike -> smoothed = 0.2*30 + 0.8*10 = 14ms -> q = 8*(1-10/14) = 2.29 <= 4.0
+        ewma.recordLatency("ep-ewma", 30_000_000L, false);
+        assertEquals(8, ewma.currentConcurrencyLimit("ep-ewma"));
+        assertEquals(0.0, registry.counter("webhook.delivery.vegas.decrease.latency").count(), 1e-6);
+
+        // Sustained high latency eventually crosses BETA and backs off
+        for (int i = 0; i < 6; i++) {
+            ewma.recordLatency("ep-ewma", 100_000_000L, false);
+        }
+        assertTrue(ewma.currentConcurrencyLimit("ep-ewma") < 8);
+        assertTrue(registry.counter("webhook.delivery.vegas.decrease.latency").count() >= 1.0);
+
+        // Fixed concurrency mode ignores latency and timeout feedback
+        var fixedRegistry = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        AdaptiveEndpointController fixed = new AdaptiveEndpointController(8, 2, 16, false, 0.2, fixedRegistry);
+        for (int i = 0; i < 10; i++) {
+            fixed.recordLatency("ep-fixed", 100_000_000L, false);
+            fixed.recordLatency("ep-fixed", 100_000_000L, true);
+        }
+        assertEquals(8, fixed.currentConcurrencyLimit("ep-fixed"));
+        assertEquals(0.0, fixedRegistry.counter("webhook.delivery.vegas.increase").count(), 1e-6);
+        assertEquals(0.0, fixedRegistry.counter("webhook.delivery.vegas.decrease.latency").count(), 1e-6);
+        assertEquals(0.0, fixedRegistry.counter("webhook.delivery.vegas.decrease.failure").count(), 1e-6);
+    }
 }

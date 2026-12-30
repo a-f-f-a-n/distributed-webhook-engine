@@ -30,6 +30,11 @@ webhook:
     http-request-timeout-ms: 5000
     poll-interval-ms: 25
     max-event-age-hours: 24
+    adaptive-concurrency-enabled: true
+    per-endpoint-initial-concurrency: 8
+    per-endpoint-min-concurrency: 2
+    per-endpoint-max-concurrency: 16
+    vegas-rtt-ewma-alpha: 0.2
   aws:
     enabled: false
     region: us-east-1
@@ -41,6 +46,7 @@ webhook:
     enabled: false
   redis:
     enabled: false
+    rate-limit-lease-batch-size: 1
     fallback-rate-divisor: 2
   reconciler:
     stale-after-seconds: 300

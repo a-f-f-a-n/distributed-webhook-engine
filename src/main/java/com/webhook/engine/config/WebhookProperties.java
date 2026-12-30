@@ -61,6 +61,15 @@ public class WebhookProperties {
         private long maxEventAgeHours = 24;
         @Min(1)
         private int maxInFlightDeliveries = 32;
+        private boolean adaptiveConcurrencyEnabled = true;
+        @Min(1)
+        private int perEndpointInitialConcurrency = 8;
+        @Min(1)
+        private int perEndpointMinConcurrency = 2;
+        @Min(1)
+        private int perEndpointMaxConcurrency = 16;
+        @DecimalMin("0.01")
+        private double vegasRttEwmaAlpha = 0.2;
 
         public int getMaxAttempts() { return maxAttempts; }
         public void setMaxAttempts(int maxAttempts) { this.maxAttempts = maxAttempts; }
@@ -90,6 +99,26 @@ public class WebhookProperties {
         public void setMaxEventAgeHours(long maxEventAgeHours) { this.maxEventAgeHours = maxEventAgeHours; }
         public int getMaxInFlightDeliveries() { return maxInFlightDeliveries; }
         public void setMaxInFlightDeliveries(int maxInFlightDeliveries) { this.maxInFlightDeliveries = maxInFlightDeliveries; }
+        public boolean isAdaptiveConcurrencyEnabled() { return adaptiveConcurrencyEnabled; }
+        public void setAdaptiveConcurrencyEnabled(boolean adaptiveConcurrencyEnabled) {
+            this.adaptiveConcurrencyEnabled = adaptiveConcurrencyEnabled;
+        }
+        public int getPerEndpointInitialConcurrency() { return perEndpointInitialConcurrency; }
+        public void setPerEndpointInitialConcurrency(int perEndpointInitialConcurrency) {
+            this.perEndpointInitialConcurrency = perEndpointInitialConcurrency;
+        }
+        public int getPerEndpointMinConcurrency() { return perEndpointMinConcurrency; }
+        public void setPerEndpointMinConcurrency(int perEndpointMinConcurrency) {
+            this.perEndpointMinConcurrency = perEndpointMinConcurrency;
+        }
+        public int getPerEndpointMaxConcurrency() { return perEndpointMaxConcurrency; }
+        public void setPerEndpointMaxConcurrency(int perEndpointMaxConcurrency) {
+            this.perEndpointMaxConcurrency = perEndpointMaxConcurrency;
+        }
+        public double getVegasRttEwmaAlpha() { return vegasRttEwmaAlpha; }
+        public void setVegasRttEwmaAlpha(double vegasRttEwmaAlpha) {
+            this.vegasRttEwmaAlpha = vegasRttEwmaAlpha;
+        }
     }
 
     public static class Aws {
