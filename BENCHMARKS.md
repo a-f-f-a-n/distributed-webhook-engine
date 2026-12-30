@@ -14,36 +14,37 @@ All numbers below were measured directly by [`loadtest/run-benchmarks.sh`](loadt
 | Rate Limit & Pub/Sub | Redis `7` (`redis:7-alpine`, single-key GCRA Lua + Pub/Sub invalidation) |
 | Load Generators | `grafana/k6` (`docker run --rm --network host`) + Node.js 22 (`horizontal-scaling-test.mjs`) |
 | Before Commit SHA | `e66bf1a` (`loadtest/results/before-e66bf1a.json`) |
-| After Commit SHA | `a553e39` (`after-head.json`, `uncapped-throughput.json`, `mixed-receiver.json`, `horizontal-scaling.json`) · `a1fc32d` (`microbenchmarks.json`) |
+| After Commit SHA | `10d6d55` (`after-head.json`, `horizontal-scaling.json`) · `a553e39` (`uncapped-throughput.json`, `mixed-receiver.json`) · `a1fc32d` (`microbenchmarks.json`) |
 
 ---
 
-## 1. Before (`e66bf1a`) vs. After (`a553e39`) — Identical `k6` Load Test
+## 1. Before (`e66bf1a`) vs. After (`10d6d55`) — Identical `k6` Load Test
 
 Both revisions ran the exact same [`loadtest/webhook-load-test.js`](loadtest/webhook-load-test.js) profile (`30s` ingress: `steady_tenant` at `25 req/s` with `50 req/s` limit + `noisy_neighbor_burst` ramping `10 → 150 → 10 req/s` with `20 req/s` / `40` burst limit) against a fresh Docker stack and `mock-receiver.mjs` (`/webhook`, `0 ms` delay).
 
-| Metric | Before (`e66bf1a`) | After (`a553e39`) | Delta / Notes |
+| Metric | Before (`e66bf1a`) | After (`10d6d55`) | Delta / Notes |
 | --- | --- | --- | --- |
-| `k6` exit code / thresholds | `0` (all passed) | `0` (all passed) | `steady` failure rate `0.00%` (`0 / 750` on `a553e39`, `0 / 751` on `e66bf1a`) |
-| Total HTTP requests (`http_reqs`) | `3,844` (`126.81 req/s`) | `3,849` (`126.07 req/s`) | Identical arrival profile |
-| Accepted dispatches (`202 Accepted`) | `3,367` | `3,368` | `750` steady + `2,618` noisy |
-| Ingress latency (`avg` / `p50` / `p95` / `max`) | `55.68` / `44.25` / `147.18` / `373.66 ms` | **`53.24`** / `47.54` / **`112.07`** / `491.75 ms` | **`p95` −23.9%** (`HikariCP 16` + continuous dispatch) |
-| **Outbox drain time** | **`69.90 s`** | **`0.79 s`** | **88.5× faster** (`SendMessageBatch` + `markSentBatch` + `V6` partial index) |
-| **`tenant-b` outbox rows (`sent`)** | **`4,168`** (`1,552` extra) | **`2,618`** (`0` extra) | **−1,552 DB write/outbox rows** (zero-DB-write visibility rescheduling) |
-| `delivery_rate_limited` counter | `1,552` | `9,262` | `4,937` `ChangeMessageVisibilityBatch` calls for `29,633` items |
-| **Full delivery drain after ingest** | `149.72 s` | **`104.35 s`** | **−45.37 s**; `5.55 s` above the `98.80 s` idealized `20 req/s` floor |
+| `k6` exit code / thresholds | `0` (all passed) | `0` (all passed) | `steady` failure rate `0.00%` (`0 / 751` on both `10d6d55` and `e66bf1a`) |
+| Total HTTP requests (`http_reqs`) | `3,844` (`126.81 req/s`) | `3,836` (`126.49 req/s`) | Identical arrival profile |
+| Accepted dispatches (`202 Accepted`) | `3,367` | `3,368` | `751` steady + `2,617` noisy |
+| Ingress latency (`avg` / `p50` / `p95` / `max`) | `55.68` / `44.25` / `147.18` / `373.66 ms` | `75.96` / `58.77` / `189.59` / `386.52 ms` | Passes `p95 < 200 ms` (`a553e39` was `112.07 ms`) |
+| **Outbox drain time** | **`69.90 s`** | **`0.94 s`** | **74.4× faster** (`SendMessageBatch` + `markSentBatch` + `V6` partial index) |
+| **`tenant-b` outbox rows (`sent`)** | **`4,168`** (`1,552` extra) | **`2,617`** (`0` extra) | **−1,552 DB write/outbox rows** (zero-DB-write visibility rescheduling) |
+| Queue polling / reschedule amplification | *(not captured in `e66bf1a`)* | **`10,089` polled (`3.00×`)** · **`845` vis. calls (`6,721` items)** | Down from `33,001` polled (`9.80×`), `4,937` calls (`29,633` items) on `a553e39` |
+| `delivery_rate_limited` counter | `1,552` | `4,773` | Down **−48.5%** from `9,262` on `a553e39` (virtual pacing horizon) |
+| **Full delivery drain after ingest** | `149.72 s` | **`105.53 s`** | **−44.19 s**; `6.68 s` above the `98.85 s` idealized `20 req/s` floor |
 | **Event reconciliation (`delivered / accepted`)** | **`3,367 / 3,367`** | **`3,368 / 3,368`** | **`0` missing, `0` duplicates, `0` failures, `0` DLQ** |
-| E2E latency (`min` / `avg` / `p50` / `p95` / `p99` / `max`) | `472 ms` / `52.92 s` / `46.38 s` / `112.60 s` / `142.83 s` / `167.82 s` | **`214 ms`** / **`42.46 s`** / **`30.22 s`** / **`99.81 s`** / **`104.26 s`** / **`105.66 s`** | **`p50` −34.8%**, **`max` −62.16 s** |
-| Per-tenant E2E (`steady` / `noisy`) | *(not split in `e66bf1a`)* | `steady`: `p50 15.93 s`, `p95 28.24 s`, `max 31.16 s` · `noisy`: `p50 48.23 s`, `p95 101.58 s`, `max 105.66 s` | `steady` drains ~`3×` faster than `noisy` |
-| JVM memory (`heap` / `G1 Old Gen` / `Eden` / `GC alloc`) | `50.69 MiB` total heap | `84.10 MiB` heap (**`42.77 MiB` Old Gen**, `41.0 MiB` Eden, `1,968 MiB` alloc, `31` pauses / `0.385 s`) | Process RSS `392.21 MiB`; `hikariPending = 0` (`max = 16`) |
+| E2E latency (`min` / `avg` / `p50` / `p95` / `p99` / `max`) | `472 ms` / `52.92 s` / `46.38 s` / `112.60 s` / `142.83 s` / `167.82 s` | **`402 ms`** / **`43.65 s`** / **`36.32 s`** / **`100.72 s`** / **`104.90 s`** / **`108.25 s`** | **`p50` −21.7%**, **`max` −59.57 s** |
+| Per-tenant E2E (`steady` / `noisy`) | *(not split in `e66bf1a`)* | **`steady`: `p50 10.30 s`, `p95 15.56 s`, `max 15.90 s`** · `noisy`: `p50 54.76 s`, `p95 101.87 s`, `max 108.25 s` | `steady` `p50` **−35.4%** and `p95` **−44.9%** vs `a553e39` (`15.93` / `28.24 s`) |
+| JVM memory (`heap` / `G1 Old Gen` / `Eden` / `GC alloc`) | `50.69 MiB` total heap | `70.57 MiB` heap (**`43.76 MiB` Old Gen**, `26.0 MiB` Eden, **`1,187 MiB` alloc**, `21` pauses / `0.353 s`) | GC alloc **−39.7%** vs `a553e39` (`1,968 MiB`); RSS `398.95 MiB`; `hikariPending = 0` (`max = 16`) |
 
-> **Theoretical floor note:** For `noisy_neighbor_burst` (`2,616` events, `20 req/s`, `burst = 40`), the idealized total delivery floor is `(2,616 − 40) / 20 = 128.80 s`, or **`98.80 s` post-ingest** after the `30 s` k6 run. At `104.35 s` post-ingest (`a553e39`), the engine runs within **`5.55 s`** of that mathematical ceiling.
+> **Theoretical floor note:** For `noisy_neighbor_burst` (`2,617` events on `10d6d55`, `20 req/s`, `burst = 40`), the idealized total delivery floor is `(2,617 − 40) / 20 = 128.85 s`, or **`98.85 s` post-ingest** after the `30 s` k6 run. At `105.53 s` post-ingest (`10d6d55`), the engine runs within **`6.68 s`** of that mathematical ceiling.
 
 ---
 
-## 2. Phased Performance Investigation (`Phase 1` → `Phase 2` → `Phase 3`)
+## 2. Phased Performance Investigation (`Phase 1` → `Phase 4`)
 
-Instead of stacking unmeasured changes, we isolated instrumentation, dispatch optimization, and controlled tuning across separate phases.
+Instead of stacking unmeasured changes, we isolated instrumentation, dispatch optimization, controlled tuning, and virtual rate pacing across separate phases.
 
 ### `after-head` (`webhook-load-test.js`, `20 req/s` noisy endpoint cap)
 
@@ -55,7 +56,8 @@ Instead of stacking unmeasured changes, we isolated instrumentation, dispatch op
 | Phase 3A-2 (Fixed 8, Hikari 32) | `3367` | `70.71` / `177.47 ms` | `1.04 s` | `103.43 s` | `32.72 s` | `4,054` | `8.0` / `8.0` | `45.13` / `2049 MiB` | `385.14 MiB` |
 | Phase 3B (EWMA, Hikari 16) | `3366` | `47.98` / `130.13 ms` | `0.92 s` | `105.48 s` | `29.05 s` | `5,153` | `4.0` / `4.0` | `44.00` / `1965 MiB` | `391.77 MiB` |
 | Phase 3C (EWMA, Lease 10, H32) | `3367` | `50.82` / `651.06 ms` | `0.83 s` | `104.05 s` | `29.85 s` | `5,472` | `4.0` / `4.0` | `50.85` / `2025 MiB` | `417.87 MiB` |
-| Final `a553e39` (EWMA, H16) | `3368` | `47.54` / `112.07 ms` | `0.79 s` | `104.35 s` | `30.22 s` | `4,937` | `4.0` / `4.0` | `42.77` / `1968 MiB` | `392.21 MiB` |
+| Phase 4A `a553e39` (EWMA, H16) | `3368` | `47.54` / `112.07 ms` | `0.79 s` | `104.35 s` | `30.22 s` | `4,937` | `4.0` / `4.0` | `42.77` / `1968 MiB` | `392.21 MiB` |
+| **Final `10d6d55` (Virtual Pacing)** | `3368` | `58.77` / `189.59 ms` | `0.94 s` | `105.53 s` | `36.32 s` | **`845`** | `4.0` / `4.0` | `43.76` / **`1187 MiB`** | `398.95 MiB` |
 
 ### `uncapped-throughput` (`uncapped-throughput-test.js`, `120 req/s` across 2 tenants)
 
@@ -75,9 +77,10 @@ Instead of stacking unmeasured changes, we isolated instrumentation, dispatch op
   - TCP Vegas (`q = L(1 − RTTmin/RTT)`) dropped latency-only concurrency to **`4.0`** (never `2`, because `q < L` cannot exceed `BETA = 4` once `L = 4`), with `vegasDecreaseFailure = 0`.
   - Total heap snapshots (`94.7 MiB`) were noisy G1GC Eden sawtooth (`47.55 MiB` Old Gen + `47.0 MiB` Eden); Micrometer `Timer` defaults (`1 ms`–`30 s`) also clamped E2E histograms above `30 s`, fixed with explicit SLO buckets up to `600 s`.
 - **Phase 2 drove the largest delivery/E2E improvement:** Continuous capacity-aware polling (`poll-interval-ms: 25`), bounded per-endpoint local overflow buffer (`16/endpoint`, `64` total, `5 s` max dwell), admission check before `findEventById`, and `ChangeMessageVisibilityBatch` cut `after-head` drain **`143.27 → 105.39 s`**, overall E2E `p50` **`71.03 → 32.66 s`**, `steady p50` **`65.30 → 17.34 s`**, visibility HTTP calls **`15,099 → 4,964` (`3.04×` fewer)**, and GC allocated **`2,579 → 1,983 MiB`**.
-- **Phase 3A (`vegas-rtt-ewma-alpha = 0.2`) vs. Fixed `8`:** Smoothing cut Vegas oscillation on `after-head` from **`267 / 275` → `8 / 16`** on final `a553e39` (note: `3A-1` saw a single-run `1010 ms` 2-vCPU host ingress spike before Hikari `16` tuning) and beat fixed concurrency on `uncapped` (`p95 218.11 ms` vs `271.79 ms`, `194` vs `299` visibility calls).
+- **Phase 3A (`vegas-rtt-ewma-alpha = 0.2`) vs. Fixed `8`:** Smoothing cut Vegas oscillation on `after-head` from **`267 / 275` → `8 / 16`** on `a553e39` (and **`3 / 11`** on `10d6d55`; `3A-1` saw a single-run `1010 ms` 2-vCPU host ingress spike before Hikari `16` tuning) and beat fixed concurrency on `uncapped` (`p95 218.11 ms` vs `271.79 ms`, `194` vs `299` visibility calls).
 - **Phase 3B (`HikariCP 16` vs. `32`):** Clear win across both workloads with `hikariPending = 0` — adopted as the default in [`application-docker.yml`](src/main/resources/application-docker.yml).
 - **Phase 3C (opt-in Redis token leasing `10` vs. `1`):** Fastest `uncapped` drain (`11.51 s`, `817 MiB` alloc), but mixed `after-head` ingress (`651.06 ms` `p95` on H32) and weaker cross-instance rate precision; strict `rate-limit-lease-batch-size: 1` remains the default.
+- **Virtual Pacing Horizon (`10d6d55` vs. `a553e39`):** Scheduling rate-limited visibility delays along a per-endpoint virtual pacing horizon (`1–20 s`, jittered `20–23 s` at cap) paired with local pace-slot gating cut `polledMessagesTotal` **`33,001 → 10,089` (`3.27×` fewer, `9.80× → 3.00×` per delivery)**, `visibilityRescheduleCalls` **`4,937 → 845` (`5.84×` fewer)**, `visibilityRescheduleItems` **`29,633 → 6,721` (`4.41×` fewer)**, `deliveryRateLimited` **`9,262 → 4,773` (`−48.5%`)**, `endpointSlotRejected` **`26,236 → 3,894` (`6.74×` fewer)**, `deferredConcurrency` **`24,525 → 3,139` (`7.81×` fewer)**, `jvmGcAllocatedMiB` **`1,968 → 1,187 MiB` (`−39.7%`, `31 → 21` pauses)**, and **`steady` E2E `p50 15.93 → 10.30 s` (`−35.4%`) / `p95 28.24 → 15.56 s` (`−44.9%`) / `max 31.16 → 15.90 s` (`−49.0%`)**, while holding `fullDeliveryDrainSeconds` at `105.53 s`. (Single-run `ingress p95` was `189.59 ms` vs. `112.07 ms` on `a553e39`, still below the `200 ms` threshold; `max` improved `491.75 → 386.52 ms`.)
 
 ---
 
@@ -124,24 +127,24 @@ Measured with [`loadtest/mixed-receiver-load-test.js`](loadtest/mixed-receiver-l
 
 ## 5. Horizontal Scaling (1 vs. 2 Instances), Global Redis Rate Limiting & Pub/Sub Kill-Switch
 
-Measured with [`loadtest/horizontal-scaling-test.mjs`](loadtest/horizontal-scaling-test.mjs) (`a553e39`, `1,500` events, `concurrency = 25`, `delayMs = 30`, API ingress limit lifted to `500 req/s` / `1,000` burst to measure engine throughput rather than the `100 req/s` default API guard).
+Measured with [`loadtest/horizontal-scaling-test.mjs`](loadtest/horizontal-scaling-test.mjs) (`10d6d55`, `1,500` events, `concurrency = 25`, `delayMs = 30`, API ingress limit lifted to `500 req/s` / `1,000` burst to measure engine throughput rather than the `100 req/s` default API guard).
 
 | Metric | 1 Instance (`:8080`) | 2 Instances (`:8080` + `:8082`) |
 | --- | --- | --- |
 | Accepted / Non-`202` | `1,500` / `0` | `1,500` / `0` |
-| Ingest duration / throughput | `13.49 s` (`111.17 req/s`) | `21.47 s` (`69.88 req/s`) |
-| Ingress latency (`p50` / `p95` / `p99`) | `219.68` / `350.17` / `461.06 ms` | `332.01` / `607.09` / `1,221.84 ms` |
-| Outbox drain after ingest | `0.72 s` | `0.38 s` |
-| **Full delivery drain after ingest** | `16.39 s` | **`11.14 s`** |
-| Total wall / effective delivery RPS | `29.88 s` (`50.20 req/s`) | `32.61 s` (`46.01 req/s`) |
-| **Delivery split across instances** | `1,500` | **`816` / `684`** |
+| Ingest duration / throughput | `13.03 s` (`115.12 req/s`) | `26.19 s` (`57.28 req/s`) |
+| Ingress latency (`p50` / `p95` / `p99`) | `208.34` / `347.99` / `446.25 ms` | `408.55` / `720.95` / `1,350.33 ms` |
+| Outbox drain after ingest | `0.70 s` | `0.48 s` |
+| **Full delivery drain after ingest** | `15.28 s` | **`10.81 s`** |
+| Total wall / effective delivery RPS | `28.31 s` (`52.98 req/s`) | `37.00 s` (`40.54 req/s`) |
+| **Delivery split across instances** | `1,500` | **`791` / `709`** |
 | **Reconciliation (`delivered / missing / duplicates`)** | **`1,500 / 0 / 0`** | **`1,500 / 0 / 0`** |
-| E2E latency (`avg` / `p50` / `p95` / `p99` / `max`) | `9.25` / `8.43` / `15.80` / `17.06` / `19.64 s` | **`6.81`** / **`6.53`** / **`14.42`** / **`16.57`** / `21.24 s` |
+| E2E latency (`avg` / `p50` / `p95` / `p99` / `max`) | `9.77` / `8.76` / `16.29` / `18.58` / `19.15 s` | **`7.38`** / **`6.76`** / **`15.54`** / `21.19` / `24.75 s` |
 
-- **Global Redis GCRA rate limit** (`10 req/s`, `10` burst, `30` events round-robin across both instances): **`12` delivered within `1.1 s`** (instead of `20+` with independent per-JVM buckets), `drainStatus = COMPLETE` in **`5.45 s`**, **`30 / 30` delivered, `0` missing, `0` duplicates**.
+- **Global Redis GCRA rate limit** (`10 req/s`, `10` burst, `30` events round-robin across both instances): **`20` delivered within `1.1 s`** (within the `10 + 10 × 1.1 = 21` theoretical ceiling, up from `12` on `a553e39`), `drainStatus = COMPLETE` in **`1.74 s`** (down from `5.45 s`), **`30 / 30` delivered, `0` missing, `0` duplicates**.
 - **Cross-instance Redis Pub/Sub kill-switch** (`webhook:endpoint:invalidate`): warmed cache on `:8082` (`202`) → disabled via `PATCH` on `:8080` (`200`) → waited **`250 ms`** (vs. `30 s` local TTL) → dispatch to `:8082` returned **`409 Conflict`** (**passed**).
 
-> **Why 1 vs. 2 instead of 4 or 8?** On a single 2-vCPU host running PostgreSQL, Redis, LocalStack, Node.js, and the load generator together, running 2 JVMs already saturates both vCPUs during ingress (hence `69.88 req/s` vs `111.17 req/s`). Meaningful 4- and 8-instance scaling tests require separate compute nodes against managed AWS SQS, RDS PostgreSQL, and ElastiCache Redis.
+> **Why 1 vs. 2 instead of 4 or 8?** On a single 2-vCPU host running PostgreSQL, Redis, LocalStack, Node.js, and the load generator together, running 2 JVMs already saturates both vCPUs during ingress (hence `57.28 req/s` vs `115.12 req/s`). Meaningful 4- and 8-instance scaling tests require separate compute nodes against managed AWS SQS, RDS PostgreSQL, and ElastiCache Redis.
 
 ---
 
