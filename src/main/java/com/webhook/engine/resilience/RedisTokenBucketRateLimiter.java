@@ -8,75 +8,152 @@ import org.springframework.data.redis.core.script.DefaultRedisScript;
 import java.time.Clock;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Distributed Redis token bucket rate limiter backed by an atomic Lua script.
+ * Distributed Redis rate limiter implementing single-key GCRA via an atomic Lua script,
+ * with optional local batch token leasing to reduce Redis round-trips under high throughput.
  * Falls back to a local {@link TokenBucketRateLimiter} if Redis is transiently unreachable.
  */
 public class RedisTokenBucketRateLimiter implements RateLimiter {
 
     private static final Logger log = LoggerFactory.getLogger(RedisTokenBucketRateLimiter.class);
     private static final String KEY_PREFIX = "webhook:ratelimit:";
+    private static final int MAX_LOCAL_LEASES = 10_000;
 
-    private static final DefaultRedisScript<Long> TOKEN_BUCKET_SCRIPT = new DefaultRedisScript<>("""
+    private static final DefaultRedisScript<Long> GCRA_SCRIPT = new DefaultRedisScript<>("""
             local key = KEYS[1]
-            local capacity = tonumber(ARGV[1])
-            local refill = tonumber(ARGV[2])
+            local emission = tonumber(ARGV[1])
+            local burst = tonumber(ARGV[2])
             local now = tonumber(ARGV[3])
             local ttl = tonumber(ARGV[4])
-            local data = redis.call('HMGET', key, 'tokens', 'ts')
-            local tokens = tonumber(data[1])
-            local ts = tonumber(data[2])
-            if tokens == nil or ts == nil then
-              tokens = capacity
-              ts = now
-            else
-              local elapsed = math.max(0, now - ts) / 1000.0
-              tokens = math.min(capacity, tokens + elapsed * refill)
-              ts = math.max(ts, now)
+            local cost = tonumber(ARGV[5])
+            local tat = tonumber(redis.call('GET', key))
+            if tat == nil then
+              tat = now
             end
-            if tokens >= 1.0 then
-              tokens = tokens - 1.0
-              redis.call('HSET', key, 'tokens', tostring(tokens), 'ts', tostring(ts))
-              redis.call('EXPIRE', key, ttl)
-              return 1
-            else
-              return 0
+            local base = math.max(now, tat)
+            local new_tat = base + (emission * cost)
+            if (new_tat - now) <= burst then
+              redis.call('SET', key, string.format('%.0f', new_tat), 'EX', ttl)
+              return cost
             end
+            if cost > 1 then
+              local available = math.floor((burst - (base - now)) / emission)
+              if available >= 1 then
+                local granted = math.min(cost, available)
+                local partial_tat = base + (emission * granted)
+                redis.call('SET', key, string.format('%.0f', partial_tat), 'EX', ttl)
+                return granted
+              end
+            end
+            return 0
             """, Long.class);
+
+    private static final class LocalLease {
+        final AtomicInteger remaining = new AtomicInteger(0);
+        volatile long expiresAtMillis;
+    }
 
     private final StringRedisTemplate redisTemplate;
     private final Clock clock;
+    private final int leaseBatchSize;
     private final TokenBucketRateLimiter localFallback;
+    private final ConcurrentMap<String, LocalLease> localLeases = new ConcurrentHashMap<>();
 
     public RedisTokenBucketRateLimiter(StringRedisTemplate redisTemplate, Clock clock) {
+        this(redisTemplate, clock, 1);
+    }
+
+    public RedisTokenBucketRateLimiter(StringRedisTemplate redisTemplate, Clock clock, int leaseBatchSize) {
         this.redisTemplate = Objects.requireNonNull(redisTemplate, "redisTemplate must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
+        if (leaseBatchSize < 1) {
+            throw new IllegalArgumentException("leaseBatchSize must be >= 1");
+        }
+        this.leaseBatchSize = leaseBatchSize;
         this.localFallback = new TokenBucketRateLimiter(clock);
     }
 
     @Override
     public boolean tryAcquire(String key, int capacity, double refillPerSecond) {
         RateLimiter.validateArgs(key, capacity, refillPerSecond);
+        if (leaseBatchSize == 1) {
+            return acquireFromRedis(key, capacity, refillPerSecond, 1) >= 1;
+        }
+        int effectiveBatch = Math.min(leaseBatchSize, Math.max(1, capacity / 4));
+        if (effectiveBatch <= 1) {
+            return acquireFromRedis(key, capacity, refillPerSecond, 1) >= 1;
+        }
+        long nowMillis = clock.millis();
+        LocalLease lease = localLeases.get(key);
+        if (lease == null) {
+            if (localLeases.size() >= MAX_LOCAL_LEASES) {
+                localLeases.entrySet().removeIf(e -> nowMillis > e.getValue().expiresAtMillis);
+            }
+            lease = localLeases.computeIfAbsent(key, k -> new LocalLease());
+        }
+        if (tryConsumeLease(lease, nowMillis)) {
+            return true;
+        }
+        synchronized (lease) {
+            long refreshedNow = clock.millis();
+            if (tryConsumeLease(lease, refreshedNow)) {
+                return true;
+            }
+            int granted = acquireFromRedis(key, capacity, refillPerSecond, effectiveBatch);
+            if (granted <= 0) {
+                return false;
+            }
+            long leaseWindowMs = Math.min(1_000L, Math.max(50L, Math.round(effectiveBatch * 1_000.0 / refillPerSecond)));
+            lease.expiresAtMillis = refreshedNow + leaseWindowMs;
+            lease.remaining.set(granted - 1);
+            return true;
+        }
+    }
+
+    private static boolean tryConsumeLease(LocalLease lease, long nowMillis) {
+        if (nowMillis > lease.expiresAtMillis) {
+            return false;
+        }
+        while (true) {
+            int current = lease.remaining.get();
+            if (current <= 0) {
+                return false;
+            }
+            if (lease.remaining.compareAndSet(current, current - 1)) {
+                return true;
+            }
+        }
+    }
+
+    private int acquireFromRedis(String key, int capacity, double refillPerSecond, int requestedCost) {
+        double emissionD = 1_000_000.0 / refillPerSecond;
+        long emissionMicros = Math.max(1L, Math.round(emissionD));
+        long burstMicros = (long) Math.min(Long.MAX_VALUE / 4.0, Math.round(capacity * emissionD));
+        long nowMicros = clock.millis() * 1_000L;
         double rawTtl = Math.ceil(capacity / refillPerSecond) * 2.0;
         long ttlSeconds = Math.max(60L, Math.min(31_536_000L, (long) Math.min(rawTtl, 31_536_000.0)));
         try {
-            Long allowed = redisTemplate.execute(
-                    TOKEN_BUCKET_SCRIPT,
+            Long granted = redisTemplate.execute(
+                    GCRA_SCRIPT,
                     List.of(KEY_PREFIX + key),
-                    Integer.toString(capacity),
-                    Double.toString(refillPerSecond),
-                    Long.toString(clock.millis()),
-                    Long.toString(ttlSeconds)
+                    Long.toString(emissionMicros),
+                    Long.toString(burstMicros),
+                    Long.toString(nowMicros),
+                    Long.toString(ttlSeconds),
+                    Integer.toString(requestedCost)
             );
-            if (allowed == null) {
+            if (granted == null) {
                 log.warn("Redis rate limiter returned null for key {}; falling back to local bucket", key);
-                return localFallback.tryAcquire(key, capacity, refillPerSecond);
+                return localFallback.tryAcquire(key, capacity, refillPerSecond) ? 1 : 0;
             }
-            return allowed == 1L;
+            return granted.intValue();
         } catch (RuntimeException ex) {
             log.warn("Redis rate limiter error for key {}; falling back to local bucket: {}", key, ex.getMessage());
-            return localFallback.tryAcquire(key, capacity, refillPerSecond);
+            return localFallback.tryAcquire(key, capacity, refillPerSecond) ? 1 : 0;
         }
     }
 }

@@ -59,4 +59,30 @@ class RedisTokenBucketRateLimiterTest {
         assertTrue(workerB.tryAcquire(key, 3, 2.0));
         assertFalse(workerA.tryAcquire(key, 3, 2.0));
     }
+
+    @Test
+    void leasesBatchedTokensAndRespectsGlobalCapacity() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-07T13:00:00Z"));
+        RedisTokenBucketRateLimiter leasedWorker = new RedisTokenBucketRateLimiter(redisTemplate, clock, 5);
+        RedisTokenBucketRateLimiter observer = new RedisTokenBucketRateLimiter(redisTemplate, clock, 1);
+
+        String key = "ep-leased-1";
+        // Capacity = 20, effectiveBatch = min(5, 20/4) = 5 -> first call leases 5 tokens
+        assertTrue(leasedWorker.tryAcquire(key, 20, 10.0));
+        // Consume the other 4 leased tokens locally, then trigger a second lease of 5 (10 total)
+        for (int i = 0; i < 9; i++) {
+            assertTrue(leasedWorker.tryAcquire(key, 20, 10.0));
+        }
+        // Only 10 tokens remain globally for observer at same timestamp
+        int observerAllowed = 0;
+        for (int i = 0; i < 15; i++) {
+            if (observer.tryAcquire(key, 20, 10.0)) {
+                observerAllowed++;
+            }
+        }
+        org.junit.jupiter.api.Assertions.assertEquals(10, observerAllowed);
+        // After lease expires with global capacity exhausted, leasedWorker is denied
+        clock.advance(Duration.ofMillis(10));
+        assertFalse(observer.tryAcquire(key, 20, 10.0));
+    }
 }

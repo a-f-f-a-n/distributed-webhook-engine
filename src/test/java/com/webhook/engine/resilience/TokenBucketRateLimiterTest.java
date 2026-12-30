@@ -37,4 +37,35 @@ class TokenBucketRateLimiterTest {
         assertTrue(limiter.tryAcquire("ep-1", 3, 2.0));
         assertFalse(limiter.tryAcquire("ep-1", 3, 2.0));
     }
+
+    @Test
+    void enforcesExactCapacityUnderVirtualThreadContention() throws Exception {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-02T12:00:00Z"));
+        TokenBucketRateLimiter limiter = new TokenBucketRateLimiter(clock);
+        int capacity = 20;
+        int threads = 16;
+        int attemptsPerThread = 5;
+        java.util.concurrent.CountDownLatch start = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicInteger granted = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.List<Thread> workers = new java.util.ArrayList<>();
+        for (int i = 0; i < threads; i++) {
+            workers.add(Thread.ofVirtual().start(() -> {
+                try {
+                    start.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                for (int j = 0; j < attemptsPerThread; j++) {
+                    if (limiter.tryAcquire("ep-hot", capacity, 10.0)) {
+                        granted.incrementAndGet();
+                    }
+                }
+            }));
+        }
+        start.countDown();
+        for (Thread t : workers) {
+            t.join(5_000L);
+        }
+        org.junit.jupiter.api.Assertions.assertEquals(capacity, granted.get());
+    }
 }

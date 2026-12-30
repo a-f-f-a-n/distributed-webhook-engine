@@ -22,6 +22,8 @@ public class WebhookProperties {
     private Aws aws = new Aws();
     @Valid @NotNull
     private Security security = new Security();
+    @Valid @NotNull
+    private Redis redis = new Redis();
 
     public Engine getEngine() { return engine; }
     public void setEngine(Engine engine) { this.engine = engine != null ? engine : new Engine(); }
@@ -29,6 +31,8 @@ public class WebhookProperties {
     public void setAws(Aws aws) { this.aws = aws != null ? aws : new Aws(); }
     public Security getSecurity() { return security; }
     public void setSecurity(Security security) { this.security = security != null ? security : new Security(); }
+    public Redis getRedis() { return redis; }
+    public void setRedis(Redis redis) { this.redis = redis != null ? redis : new Redis(); }
 
     public static class Engine {
         @Min(1)
@@ -127,5 +131,15 @@ public class WebhookProperties {
         public void setApiBurstCapacity(int apiBurstCapacity) { this.apiBurstCapacity = apiBurstCapacity; }
         public Map<String, String> getApiKeys() { return apiKeys; }
         public void setApiKeys(Map<String, String> apiKeys) { this.apiKeys = apiKeys != null ? apiKeys : new HashMap<>(); }
+    }
+
+    public static class Redis {
+        @Min(1)
+        private int rateLimitLeaseBatchSize = 1;
+
+        public int getRateLimitLeaseBatchSize() { return rateLimitLeaseBatchSize; }
+        public void setRateLimitLeaseBatchSize(int rateLimitLeaseBatchSize) {
+            this.rateLimitLeaseBatchSize = rateLimitLeaseBatchSize;
+        }
     }
 }

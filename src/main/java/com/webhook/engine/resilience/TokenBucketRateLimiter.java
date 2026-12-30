@@ -4,17 +4,20 @@ import java.time.Clock;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Thread-safe, per-key token bucket rate limiter.
+ * Lock-free per-key rate limiter implementing the Generic Cell Rate Algorithm (GCRA,
+ * ITU-T I.371 / ATM Forum TM 4.0) with a single {@link AtomicLong} Theoretical Arrival Time
+ * (TAT) per key instead of a synchronized token bucket.
  */
 public class TokenBucketRateLimiter implements RateLimiter {
 
     private static final int MAX_TRACKED_BUCKETS = 10_000;
-    private static final long IDLE_EVICT_MS = 300_000L;
+    private static final long IDLE_EVICT_MICROS = 300_000_000L;
 
     private final Clock clock;
-    private final ConcurrentMap<String, Bucket> buckets = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, AtomicLong> buckets = new ConcurrentHashMap<>();
 
     public TokenBucketRateLimiter(Clock clock) {
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
@@ -23,23 +26,36 @@ public class TokenBucketRateLimiter implements RateLimiter {
     @Override
     public boolean tryAcquire(String key, int capacity, double refillPerSecond) {
         RateLimiter.validateArgs(key, capacity, refillPerSecond);
-        long nowMillis = clock.millis();
-        evictIfOversized(nowMillis);
-        final boolean[] acquired = new boolean[1];
-        buckets.compute(key, (k, existing) -> {
-            Bucket bucket = existing != null ? existing : new Bucket(capacity, nowMillis);
-            acquired[0] = bucket.tryConsume(capacity, refillPerSecond, nowMillis);
-            return bucket;
-        });
-        return acquired[0];
+        long nowMicros = clock.millis() * 1_000L;
+        double emissionD = 1_000_000.0 / refillPerSecond;
+        long emissionMicros = Math.max(1L, Math.round(emissionD));
+        long burstMicros = (long) Math.min(Long.MAX_VALUE / 4.0, Math.round(capacity * emissionD));
+
+        AtomicLong tat = buckets.get(key);
+        if (tat == null) {
+            evictIfOversized(nowMicros);
+            tat = buckets.computeIfAbsent(key, k -> new AtomicLong(nowMicros));
+        }
+
+        while (true) {
+            long currentTat = tat.get();
+            long base = Math.max(nowMicros, currentTat);
+            long newTat = base + emissionMicros;
+            if (newTat - nowMicros > burstMicros) {
+                return false;
+            }
+            if (tat.compareAndSet(currentTat, newTat)) {
+                return true;
+            }
+        }
     }
 
-    private void evictIfOversized(long nowMillis) {
+    private void evictIfOversized(long nowMicros) {
         if (buckets.size() < MAX_TRACKED_BUCKETS) {
             return;
         }
-        long cutoff = nowMillis - IDLE_EVICT_MS;
-        buckets.entrySet().removeIf(e -> e.getValue().isIdleSince(cutoff));
+        long cutoff = nowMicros - IDLE_EVICT_MICROS;
+        buckets.entrySet().removeIf(e -> e.getValue().get() < cutoff);
         if (buckets.size() >= MAX_TRACKED_BUCKETS) {
             int toRemove = buckets.size() - MAX_TRACKED_BUCKETS + 1;
             var it = buckets.keySet().iterator();
@@ -48,39 +64,6 @@ public class TokenBucketRateLimiter implements RateLimiter {
                 it.remove();
                 toRemove--;
             }
-        }
-    }
-
-    private static final class Bucket {
-        private double tokens;
-        private long lastRefillMillis;
-
-        Bucket(double initialTokens, long nowMillis) {
-            this.tokens = initialTokens;
-            this.lastRefillMillis = nowMillis;
-        }
-
-        synchronized boolean isIdleSince(long cutoffMillis) {
-            return lastRefillMillis < cutoffMillis;
-        }
-
-        synchronized boolean tryConsume(int capacity, double refillPerSecond, long nowMillis) {
-            refill(capacity, refillPerSecond, nowMillis);
-            if (tokens >= 1.0) {
-                tokens -= 1.0;
-                return true;
-            }
-            return false;
-        }
-
-        private void refill(int capacity, double refillPerSecond, long nowMillis) {
-            if (nowMillis <= lastRefillMillis) {
-                return;
-            }
-            double elapsedSeconds = (nowMillis - lastRefillMillis) / 1000.0;
-            double added = elapsedSeconds * refillPerSecond;
-            tokens = Math.min(capacity, tokens + added);
-            lastRefillMillis = nowMillis;
         }
     }
 }
