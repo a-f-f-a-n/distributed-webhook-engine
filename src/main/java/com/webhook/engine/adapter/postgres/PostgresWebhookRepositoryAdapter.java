@@ -432,6 +432,28 @@ public class PostgresWebhookRepositoryAdapter implements WebhookRepositoryPort, 
     }
 
     @Override
+    public int markSentBatch(List<Long> outboxIds, String leaseToken) {
+        if (outboxIds == null || outboxIds.isEmpty() || leaseToken == null) {
+            return 0;
+        }
+        Long[] idArray = outboxIds.toArray(new Long[0]);
+        Integer updated = jdbc.execute((org.springframework.jdbc.core.ConnectionCallback<Integer>) con -> {
+            try (var ps = con.prepareStatement(
+                    "UPDATE webhook_outbox SET status = 'SENT', locked_until = NULL, lease_token = NULL WHERE lease_token = ? AND id = ANY(?)")) {
+                java.sql.Array sqlArray = con.createArrayOf("bigint", idArray);
+                try {
+                    ps.setString(1, leaseToken);
+                    ps.setArray(2, sqlArray);
+                    return ps.executeUpdate();
+                } finally {
+                    sqlArray.free();
+                }
+            }
+        });
+        return updated != null ? updated : 0;
+    }
+
+    @Override
     public boolean markFailed(long outboxId, String leaseToken, Instant nextAvailableAt) {
         int updated = jdbc.update(
                 "UPDATE webhook_outbox SET attempts = attempts + 1, available_at = ?, locked_until = NULL, lease_token = NULL WHERE id = ? AND lease_token = ?",

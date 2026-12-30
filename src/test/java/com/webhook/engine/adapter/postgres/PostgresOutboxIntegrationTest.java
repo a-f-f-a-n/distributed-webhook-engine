@@ -205,5 +205,17 @@ class PostgresOutboxIntegrationTest {
                 .findFirst()
                 .orElseThrow();
         assertEquals(customJson, claimedPreSer.rawPayloadJson());
+
+        // markSentBatch updates matching lease token rows and ignores stale token
+        adapter.append(Destination.MAIN, 0, preSerEvt);
+        adapter.append(Destination.MAIN, 0, preSerEvt);
+        var batchClaim = adapter.claimBatch(10, Duration.ofSeconds(30)).stream()
+                .filter(e -> e.id() != claimedPreSer.id())
+                .toList();
+        assertEquals(2, batchClaim.size());
+        var ids = batchClaim.stream().map(com.webhook.engine.port.OutboxPort.OutboxEntry::id).toList();
+        String batchToken = batchClaim.getFirst().leaseToken();
+        assertEquals(0, adapter.markSentBatch(ids, "stale-token"));
+        assertEquals(2, adapter.markSentBatch(ids, batchToken));
     }
 }

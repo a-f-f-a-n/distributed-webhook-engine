@@ -118,6 +118,92 @@ class SqsWebhookQueueAdapterTest {
         assertEquals("rh-bad", deleteCaptor.getValue().entries().getFirst().receiptHandle());
     }
 
+    @Test
+    void enqueueBatchChunksByTenPassesRawJsonAndReportsPartialFailure() {
+        List<com.webhook.engine.port.WebhookQueuePort.BatchEnqueueItem> items = new java.util.ArrayList<>();
+        for (int i = 0; i < 12; i++) {
+            items.add(new com.webhook.engine.port.WebhookQueuePort.BatchEnqueueItem(
+                    "b-" + i, sampleEvent(), "{\"raw\":" + i + "}",
+                    com.webhook.engine.port.OutboxPort.Destination.MAIN, i == 0 ? 5 : 0));
+        }
+        items.add(new com.webhook.engine.port.WebhookQueuePort.BatchEnqueueItem(
+                "dlq-1", sampleEvent(), "{\"dlq\":true}",
+                com.webhook.engine.port.OutboxPort.Destination.DLQ, 0));
+
+        when(sqsClient.sendMessageBatch(any(software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest.class)))
+                .thenAnswer(inv -> {
+                    software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest req = inv.getArgument(0);
+                    List<software.amazon.awssdk.services.sqs.model.SendMessageBatchResultEntry> ok = new java.util.ArrayList<>();
+                    List<software.amazon.awssdk.services.sqs.model.BatchResultErrorEntry> fail = new java.util.ArrayList<>();
+                    for (var e : req.entries()) {
+                        if ("b-1".equals(e.id())) {
+                            fail.add(software.amazon.awssdk.services.sqs.model.BatchResultErrorEntry.builder()
+                                    .id(e.id()).code("InvalidParameter").senderFault(true).message("bad").build());
+                        } else {
+                            ok.add(software.amazon.awssdk.services.sqs.model.SendMessageBatchResultEntry.builder()
+                                    .id(e.id()).messageId("m-" + e.id()).build());
+                        }
+                    }
+                    return software.amazon.awssdk.services.sqs.model.SendMessageBatchResponse.builder()
+                            .successful(ok).failed(fail).build();
+                });
+
+        var result = adapter.enqueueBatch(items);
+
+        assertEquals(12, result.succeededIds().size());
+        assertEquals(1, result.failedErrors().size());
+        var sqsErr = (software.amazon.awssdk.services.sqs.model.SqsException) result.failedErrors().get("b-1");
+        assertEquals(400, sqsErr.statusCode());
+
+        ArgumentCaptor<software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest> captor =
+                ArgumentCaptor.forClass(software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest.class);
+        verify(sqsClient, org.mockito.Mockito.times(3)).sendMessageBatch(captor.capture());
+        assertEquals(10, captor.getAllValues().get(0).entries().size());
+        assertEquals("{\"raw\":0}", captor.getAllValues().get(0).entries().getFirst().messageBody());
+        assertEquals(5, captor.getAllValues().get(0).entries().getFirst().delaySeconds());
+        assertEquals(2, captor.getAllValues().get(1).entries().size());
+        assertEquals(1, captor.getAllValues().get(2).entries().size());
+        assertEquals("https://sqs.us-east-1.amazonaws.com/123456789012/webhooks-dlq",
+                captor.getAllValues().get(2).queueUrl());
+    }
+
+    @Test
+    void pollsMultiplePagesUpToRequestedMaxMessages() throws Exception {
+        String validJson = objectMapper.writeValueAsString(sampleEvent());
+        java.util.function.Function<Integer, List<Message>> page = count -> {
+            List<Message> list = new java.util.ArrayList<>();
+            for (int i = 0; i < count; i++) {
+                list.add(Message.builder().body(validJson).receiptHandle("rh-" + i).build());
+            }
+            return list;
+        };
+        when(sqsClient.receiveMessage(any(ReceiveMessageRequest.class)))
+                .thenReturn(ReceiveMessageResponse.builder().messages(page.apply(10)).build())
+                .thenReturn(ReceiveMessageResponse.builder().messages(page.apply(10)).build())
+                .thenReturn(ReceiveMessageResponse.builder().messages(page.apply(5)).build());
+
+        var polled = adapter.poll(25);
+        assertEquals(25, polled.size());
+
+        ArgumentCaptor<ReceiveMessageRequest> captor = ArgumentCaptor.forClass(ReceiveMessageRequest.class);
+        verify(sqsClient, org.mockito.Mockito.times(3)).receiveMessage(captor.capture());
+        assertEquals(1, captor.getAllValues().get(0).waitTimeSeconds());
+        assertEquals(0, captor.getAllValues().get(1).waitTimeSeconds());
+        assertEquals(5, captor.getAllValues().get(2).maxNumberOfMessages());
+    }
+
+    @Test
+    void reschedulesVisibilityTimeoutClampingBounds() {
+        org.junit.jupiter.api.Assertions.assertFalse(adapter.rescheduleVisibility("", 10));
+        org.junit.jupiter.api.Assertions.assertTrue(adapter.rescheduleVisibility("rh-vis", 0));
+
+        ArgumentCaptor<software.amazon.awssdk.services.sqs.model.ChangeMessageVisibilityRequest> captor =
+                ArgumentCaptor.forClass(software.amazon.awssdk.services.sqs.model.ChangeMessageVisibilityRequest.class);
+        verify(sqsClient).changeMessageVisibility(captor.capture());
+        assertEquals("rh-vis", captor.getValue().receiptHandle());
+        assertEquals(1, captor.getValue().visibilityTimeout());
+    }
+
     private WebhookEvent sampleEvent() {
         return new WebhookEvent(
                 "evt-1", "ep-1", "order.created", "{\"id\":1}",

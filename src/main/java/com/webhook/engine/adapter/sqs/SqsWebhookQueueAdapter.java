@@ -7,16 +7,22 @@ import com.webhook.engine.port.WebhookQueuePort;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import software.amazon.awssdk.services.sqs.SqsClient;
+import software.amazon.awssdk.services.sqs.model.ChangeMessageVisibilityRequest;
 import software.amazon.awssdk.services.sqs.model.DeleteMessageBatchRequest;
 import software.amazon.awssdk.services.sqs.model.DeleteMessageBatchRequestEntry;
 import software.amazon.awssdk.services.sqs.model.DeleteMessageRequest;
 import software.amazon.awssdk.services.sqs.model.Message;
 import software.amazon.awssdk.services.sqs.model.ReceiveMessageRequest;
+import software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest;
+import software.amazon.awssdk.services.sqs.model.SendMessageBatchRequestEntry;
 import software.amazon.awssdk.services.sqs.model.SendMessageRequest;
+import software.amazon.awssdk.services.sqs.model.SqsException;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 public class SqsWebhookQueueAdapter implements WebhookQueuePort {
@@ -24,6 +30,8 @@ public class SqsWebhookQueueAdapter implements WebhookQueuePort {
     private static final Logger log = LoggerFactory.getLogger(SqsWebhookQueueAdapter.class);
     public static final int MAX_SQS_DELAY_SECONDS = 900;
     public static final int DEFAULT_VISIBILITY_TIMEOUT_SECONDS = 30;
+    private static final int MAX_SQS_BATCH_SIZE = 10;
+    private static final int MAX_VISIBILITY_TIMEOUT_SECONDS = 43_200;
 
     private final SqsClient sqsClient;
     private final ObjectMapper objectMapper;
@@ -68,47 +76,135 @@ public class SqsWebhookQueueAdapter implements WebhookQueuePort {
     }
 
     @Override
-    public List<QueueMessage> poll(int maxMessages) {
-        int capped = Math.max(1, Math.min(10, maxMessages));
-        ReceiveMessageRequest request = ReceiveMessageRequest.builder()
-                .queueUrl(queueUrl)
-                .maxNumberOfMessages(capped)
-                .visibilityTimeout(visibilityTimeoutSeconds)
-                .waitTimeSeconds(1)
-                .build();
-
-        List<Message> messages = sqsClient.receiveMessage(request).messages();
-        if (messages.isEmpty()) {
-            return List.of();
+    public BatchEnqueueResult enqueueBatch(List<BatchEnqueueItem> items) {
+        if (items == null || items.isEmpty()) {
+            return new BatchEnqueueResult(List.of(), Map.of());
         }
-        List<QueueMessage> valid = new ArrayList<>(messages.size());
-        List<DeleteMessageBatchRequestEntry> poisonDeletes = new ArrayList<>();
-        for (int i = 0; i < messages.size(); i++) {
-            Message msg = messages.get(i);
-            try {
-                WebhookEvent event = objectMapper.readValue(msg.body(), WebhookEvent.class);
-                valid.add(new QueueMessage(msg.receiptHandle(), event));
-            } catch (JsonProcessingException e) {
-                log.error("Malformed SQS message body (messageId={}); routing raw body to DLQ and deleting", msg.messageId(), e);
+        List<String> succeeded = new ArrayList<>(items.size());
+        Map<String, RuntimeException> failed = new LinkedHashMap<>();
+
+        List<BatchEnqueueItem> mainItems = new ArrayList<>();
+        List<BatchEnqueueItem> dlqItems = new ArrayList<>();
+        for (BatchEnqueueItem item : items) {
+            if (item.destination() == com.webhook.engine.port.OutboxPort.Destination.DLQ) {
+                dlqItems.add(item);
+            } else {
+                mainItems.add(item);
+            }
+        }
+        sendBatchForUrl(queueUrl, mainItems, true, succeeded, failed);
+        sendBatchForUrl(dlqUrl, dlqItems, false, succeeded, failed);
+        return new BatchEnqueueResult(succeeded, failed);
+    }
+
+    private void sendBatchForUrl(
+            String targetQueueUrl,
+            List<BatchEnqueueItem> items,
+            boolean allowDelay,
+            List<String> succeeded,
+            Map<String, RuntimeException> failed) {
+        for (int start = 0; start < items.size(); start += MAX_SQS_BATCH_SIZE) {
+            List<BatchEnqueueItem> chunk = items.subList(start, Math.min(start + MAX_SQS_BATCH_SIZE, items.size()));
+            List<SendMessageBatchRequestEntry> entries = new ArrayList<>(chunk.size());
+            List<BatchEnqueueItem> validChunk = new ArrayList<>(chunk.size());
+            for (BatchEnqueueItem item : chunk) {
                 try {
-                    sqsClient.sendMessage(SendMessageRequest.builder()
-                            .queueUrl(dlqUrl)
-                            .messageBody(msg.body())
-                            .build());
-                    poisonDeletes.add(DeleteMessageBatchRequestEntry.builder()
-                            .id("poison-" + i)
-                            .receiptHandle(msg.receiptHandle())
-                            .build());
-                } catch (Exception dlqEx) {
-                    log.error("Failed to route malformed SQS message {} to DLQ", msg.messageId(), dlqEx);
+                    String body = item.rawJson() != null ? item.rawJson() : serialize(item.event());
+                    SendMessageBatchRequestEntry.Builder entryBuilder = SendMessageBatchRequestEntry.builder()
+                            .id(item.batchId())
+                            .messageBody(body);
+                    if (allowDelay && item.delaySeconds() > 0) {
+                        entryBuilder.delaySeconds(Math.min(MAX_SQS_DELAY_SECONDS, item.delaySeconds()));
+                    }
+                    entries.add(entryBuilder.build());
+                    validChunk.add(item);
+                } catch (RuntimeException ex) {
+                    failed.put(item.batchId(), ex);
+                }
+            }
+            if (entries.isEmpty()) {
+                continue;
+            }
+            try {
+                var response = sqsClient.sendMessageBatch(SendMessageBatchRequest.builder()
+                        .queueUrl(targetQueueUrl)
+                        .entries(entries)
+                        .build());
+                if (response != null) {
+                    if (response.hasSuccessful()) {
+                        response.successful().forEach(s -> succeeded.add(s.id()));
+                    }
+                    if (response.hasFailed()) {
+                        response.failed().forEach(err -> {
+                            int statusCode = Boolean.TRUE.equals(err.senderFault()) ? 400 : 500;
+                            failed.put(err.id(), (SqsException) SqsException.builder()
+                                    .message(err.message())
+                                    .statusCode(statusCode)
+                                    .build());
+                        });
+                    }
+                }
+            } catch (RuntimeException ex) {
+                for (BatchEnqueueItem item : validChunk) {
+                    failed.put(item.batchId(), ex);
                 }
             }
         }
-        if (!poisonDeletes.isEmpty()) {
-            sqsClient.deleteMessageBatch(DeleteMessageBatchRequest.builder()
+    }
+
+    @Override
+    public List<QueueMessage> poll(int maxMessages) {
+        if (maxMessages <= 0) {
+            return List.of();
+        }
+        List<QueueMessage> valid = new ArrayList<>(Math.min(maxMessages, 32));
+        int waitSeconds = 1;
+        while (valid.size() < maxMessages) {
+            int remaining = maxMessages - valid.size();
+            int capped = Math.min(MAX_SQS_BATCH_SIZE, remaining);
+            ReceiveMessageRequest request = ReceiveMessageRequest.builder()
                     .queueUrl(queueUrl)
-                    .entries(poisonDeletes)
-                    .build());
+                    .maxNumberOfMessages(capped)
+                    .visibilityTimeout(visibilityTimeoutSeconds)
+                    .waitTimeSeconds(waitSeconds)
+                    .build();
+            waitSeconds = 0;
+
+            List<Message> messages = sqsClient.receiveMessage(request).messages();
+            if (messages.isEmpty()) {
+                break;
+            }
+            List<DeleteMessageBatchRequestEntry> poisonDeletes = new ArrayList<>();
+            for (int i = 0; i < messages.size(); i++) {
+                Message msg = messages.get(i);
+                try {
+                    WebhookEvent event = objectMapper.readValue(msg.body(), WebhookEvent.class);
+                    valid.add(new QueueMessage(msg.receiptHandle(), event));
+                } catch (JsonProcessingException e) {
+                    log.error("Malformed SQS message body (messageId={}); routing raw body to DLQ and deleting", msg.messageId(), e);
+                    try {
+                        sqsClient.sendMessage(SendMessageRequest.builder()
+                                .queueUrl(dlqUrl)
+                                .messageBody(msg.body())
+                                .build());
+                        poisonDeletes.add(DeleteMessageBatchRequestEntry.builder()
+                                .id("poison-" + i)
+                                .receiptHandle(msg.receiptHandle())
+                                .build());
+                    } catch (Exception dlqEx) {
+                        log.error("Failed to route malformed SQS message {} to DLQ", msg.messageId(), dlqEx);
+                    }
+                }
+            }
+            if (!poisonDeletes.isEmpty()) {
+                sqsClient.deleteMessageBatch(DeleteMessageBatchRequest.builder()
+                        .queueUrl(queueUrl)
+                        .entries(poisonDeletes)
+                        .build());
+            }
+            if (messages.size() < capped) {
+                break;
+            }
         }
         return valid;
     }
@@ -139,8 +235,9 @@ public class SqsWebhookQueueAdapter implements WebhookQueuePort {
                         .build());
             }
         }
-        for (int start = 0; start < entries.size(); start += 10) {
-            List<DeleteMessageBatchRequestEntry> chunk = entries.subList(start, Math.min(start + 10, entries.size()));
+        for (int start = 0; start < entries.size(); start += MAX_SQS_BATCH_SIZE) {
+            List<DeleteMessageBatchRequestEntry> chunk =
+                    entries.subList(start, Math.min(start + MAX_SQS_BATCH_SIZE, entries.size()));
             var response = sqsClient.deleteMessageBatch(DeleteMessageBatchRequest.builder()
                     .queueUrl(queueUrl)
                     .entries(chunk)
@@ -148,6 +245,25 @@ public class SqsWebhookQueueAdapter implements WebhookQueuePort {
             if (response != null && response.hasFailed() && !response.failed().isEmpty()) {
                 log.warn("Failed to delete {} SQS messages in batch: {}", response.failed().size(), response.failed());
             }
+        }
+    }
+
+    @Override
+    public boolean rescheduleVisibility(String receiptHandle, int delaySeconds) {
+        if (receiptHandle == null || receiptHandle.isBlank()) {
+            return false;
+        }
+        int clamped = Math.max(1, Math.min(MAX_VISIBILITY_TIMEOUT_SECONDS, delaySeconds));
+        try {
+            sqsClient.changeMessageVisibility(ChangeMessageVisibilityRequest.builder()
+                    .queueUrl(queueUrl)
+                    .receiptHandle(receiptHandle)
+                    .visibilityTimeout(clamped)
+                    .build());
+            return true;
+        } catch (RuntimeException ex) {
+            log.warn("Failed to reschedule SQS message visibility timeout: {}", ex.getMessage());
+            return false;
         }
     }
 

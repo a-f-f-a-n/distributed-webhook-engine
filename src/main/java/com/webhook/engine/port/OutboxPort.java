@@ -45,6 +45,16 @@ public interface OutboxPort {
 
     boolean markSent(long outboxId, String leaseToken);
 
+    default int markSentBatch(List<Long> outboxIds, String leaseToken) {
+        int updated = 0;
+        for (Long id : outboxIds) {
+            if (markSent(id, leaseToken)) {
+                updated++;
+            }
+        }
+        return updated;
+    }
+
     boolean markFailed(long outboxId, String leaseToken, Instant nextAvailableAt);
 
     boolean markDead(long outboxId, String leaseToken);

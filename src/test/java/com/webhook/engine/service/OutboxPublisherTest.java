@@ -134,4 +134,22 @@ class OutboxPublisherTest {
         org.junit.jupiter.api.Assertions.assertTrue(poisonDead.get());
         assertEquals(1, queue.poll(10).size());
     }
+
+    @Test
+    void drainsMultipleBatchesInSingleTick() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-03T12:00:00Z"));
+        InMemoryOutboxAdapter outbox = new InMemoryOutboxAdapter(clock);
+        InMemoryWebhookQueueAdapter queue = new InMemoryWebhookQueueAdapter(clock);
+        for (int i = 0; i < 60; i++) {
+            outbox.append(Destination.MAIN, 0, new WebhookEvent(
+                    "evt-batch-" + i, "ep-1", "ping", "{}", Map.of(), 0,
+                    DeliveryStatus.PENDING, clock.instant(), null, null
+            ));
+        }
+
+        OutboxPublisher publisher = new OutboxPublisher(outbox, queue, clock);
+        assertEquals(60, publisher.publishPendingBatch());
+        assertEquals(0, outbox.pendingCount());
+        assertEquals(60, queue.poll(100).size());
+    }
 }

@@ -19,7 +19,10 @@ import software.amazon.awssdk.services.sqs.model.SqsException;
 
 import java.time.Clock;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -33,6 +36,8 @@ public class OutboxPublisher {
     private static final Duration SENT_OUTBOX_RETENTION = Duration.ofHours(24);
     private static final int DEFAULT_MAX_OUTBOX_ATTEMPTS = 10;
     private static final int PROD_MAX_OUTBOX_ATTEMPTS = 120;
+    static final int BATCH_SIZE = 50;
+    private static final int MAX_BATCHES_PER_TICK = 10;
     private static final ObjectMapper DEFAULT_MAPPER = new ObjectMapper().registerModule(new JavaTimeModule());
 
     private final OutboxPort outbox;
@@ -81,40 +86,72 @@ public class OutboxPublisher {
 
     @Scheduled(fixedDelayString = "${webhook.outbox.poll-interval-ms:100}")
     public int publishPendingBatch() {
-        List<OutboxEntry> entries = outbox.claimBatch(20, LEASE_DURATION);
-        int published = 0;
-        for (OutboxEntry entry : entries) {
-            try {
-                WebhookEvent event = entry.event() != null
-                        ? entry.event()
-                        : objectMapper.readValue(entry.rawPayloadJson(), WebhookEvent.class);
-                dispatchToQueue(queue, entry.destination(), entry.delaySeconds(), event);
-                if (outbox.markSent(entry.id(), entry.leaseToken())) {
-                    published++;
-                }
-            } catch (JsonProcessingException | IllegalArgumentException ex) {
-                if (outbox.markDead(entry.id(), entry.leaseToken())) {
-                    log.error("Poison outbox entry {} (eventId={}); marked FAILED immediately",
-                            entry.id(), entry.eventId(), ex);
-                }
-            } catch (RuntimeException ex) {
-                boolean nonRetryableSqs = ex instanceof SqsException sqsEx
-                        && sqsEx.statusCode() >= 400 && sqsEx.statusCode() < 500;
-                if (nonRetryableSqs || entry.attempts() + 1 >= maxAttempts) {
-                    if (outbox.markDead(entry.id(), entry.leaseToken())) {
-                        log.error("Outbox entry {} (eventId={}) marked FAILED (nonRetryable={}, attempts={})",
-                                entry.id(), entry.eventId(), nonRetryableSqs, entry.attempts() + 1, ex);
+        int totalPublished = 0;
+        for (int round = 0; round < MAX_BATCHES_PER_TICK; round++) {
+            List<OutboxEntry> entries = outbox.claimBatch(BATCH_SIZE, LEASE_DURATION);
+            if (entries.isEmpty()) {
+                break;
+            }
+            List<WebhookQueuePort.BatchEnqueueItem> validItems = new ArrayList<>(entries.size());
+            Map<String, OutboxEntry> entriesByBatchId = new LinkedHashMap<>(entries.size());
+            for (OutboxEntry entry : entries) {
+                try {
+                    WebhookEvent event = entry.event();
+                    if (event == null) {
+                        event = objectMapper.readValue(entry.rawPayloadJson(), WebhookEvent.class);
                     }
-                } else {
-                    long backoffSeconds = Math.min(60, 1L << Math.min(entry.attempts(), 6));
-                    if (outbox.markFailed(entry.id(), entry.leaseToken(), clock.instant().plusSeconds(backoffSeconds))) {
-                        log.warn("Failed to publish outbox entry {} (eventId={}); rescheduled in {}s",
-                                entry.id(), entry.eventId(), backoffSeconds, ex);
+                    String batchId = Long.toString(entry.id());
+                    validItems.add(new WebhookQueuePort.BatchEnqueueItem(
+                            batchId, event, entry.rawPayloadJson(), entry.destination(), entry.delaySeconds()));
+                    entriesByBatchId.put(batchId, entry);
+                } catch (JsonProcessingException | IllegalArgumentException ex) {
+                    if (outbox.markDead(entry.id(), entry.leaseToken())) {
+                        log.error("Poison outbox entry {} (eventId={}); marked FAILED immediately",
+                                entry.id(), entry.eventId(), ex);
                     }
                 }
             }
+            if (!validItems.isEmpty()) {
+                WebhookQueuePort.BatchEnqueueResult result = queue.enqueueBatch(validItems);
+                Map<String, List<Long>> succeededByToken = new LinkedHashMap<>();
+                for (String batchId : result.succeededIds()) {
+                    OutboxEntry entry = entriesByBatchId.get(batchId);
+                    if (entry != null) {
+                        succeededByToken
+                                .computeIfAbsent(entry.leaseToken(), k -> new ArrayList<>())
+                                .add(entry.id());
+                    }
+                }
+                for (Map.Entry<String, List<Long>> group : succeededByToken.entrySet()) {
+                    totalPublished += outbox.markSentBatch(group.getValue(), group.getKey());
+                }
+                for (Map.Entry<String, RuntimeException> failure : result.failedErrors().entrySet()) {
+                    OutboxEntry entry = entriesByBatchId.get(failure.getKey());
+                    if (entry == null) {
+                        continue;
+                    }
+                    RuntimeException ex = failure.getValue();
+                    boolean nonRetryableSqs = ex instanceof SqsException sqsEx
+                            && sqsEx.statusCode() >= 400 && sqsEx.statusCode() < 500;
+                    if (nonRetryableSqs || entry.attempts() + 1 >= maxAttempts) {
+                        if (outbox.markDead(entry.id(), entry.leaseToken())) {
+                            log.error("Outbox entry {} (eventId={}) marked FAILED (nonRetryable={}, attempts={})",
+                                    entry.id(), entry.eventId(), nonRetryableSqs, entry.attempts() + 1, ex);
+                        }
+                    } else {
+                        long backoffSeconds = Math.min(60, 1L << Math.min(entry.attempts(), 6));
+                        if (outbox.markFailed(entry.id(), entry.leaseToken(), clock.instant().plusSeconds(backoffSeconds))) {
+                            log.warn("Failed to publish outbox entry {} (eventId={}); rescheduled in {}s",
+                                    entry.id(), entry.eventId(), backoffSeconds, ex);
+                        }
+                    }
+                }
+            }
+            if (entries.size() < BATCH_SIZE) {
+                break;
+            }
         }
-        return published;
+        return totalPublished;
     }
 
     @Scheduled(fixedDelayString = "${webhook.outbox.cleanup-interval-ms:3600000}")

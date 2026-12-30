@@ -520,4 +520,90 @@ class WebhookDeliveryEngineTest {
         assertTrue(result.errorMessage().contains("Credential/signing error"));
         assertEquals(DeliveryStatus.DEAD_LETTER, repository.findEventById("evt-bad-crypto").orElseThrow().status());
     }
+
+    @Test
+    void reschedulesRateLimitedAndCircuitOpenViaVisibilityWithoutDbWrites() {
+        java.util.concurrent.atomic.AtomicInteger visibilityReschedules = new java.util.concurrent.atomic.AtomicInteger();
+        InMemoryWebhookQueueAdapter visQueue = new InMemoryWebhookQueueAdapter(clock) {
+            @Override
+            public boolean rescheduleVisibility(String receiptHandle, int delaySeconds) {
+                visibilityReschedules.incrementAndGet();
+                return true;
+            }
+        };
+        java.util.concurrent.atomic.AtomicInteger claimCalls = new java.util.concurrent.atomic.AtomicInteger();
+        InMemoryWebhookRepositoryAdapter trackingRepo = new InMemoryWebhookRepositoryAdapter() {
+            @Override
+            public java.util.Optional<WebhookEvent> tryClaimForDelivery(WebhookEvent current, Instant now, Instant leaseUntil) {
+                claimCalls.incrementAndGet();
+                return super.tryClaimForDelivery(current, now, leaseUntil);
+            }
+        };
+        trackingRepo.saveEndpoint(endpoint); // burst = 2
+
+        WebhookDeliveryEngine engine = engineBuilder(
+                trackingRepo, visQueue, (url, body, headers) -> new HttpResponse(200, "ok", null))
+                .maxAttempts(3).build();
+
+        // Exhaust burst tokens (2 DB claims)
+        for (int i = 1; i <= 2; i++) {
+            WebhookEvent e = new WebhookEvent(
+                    "evt-vis-ok-" + i, "ep-1", "ping", "{}", Map.of(), 0,
+                    DeliveryStatus.PENDING, clock.instant(), null, null);
+            trackingRepo.saveEvent(e);
+            assertTrue(engine.deliver(e, "rh-ok-" + i).delivered());
+        }
+        assertEquals(2, claimCalls.get());
+
+        // Rate-limited event with receipt handle -> visibility rescheduled, zero DB claim
+        WebhookEvent limited = new WebhookEvent(
+                "evt-vis-rl", "ep-1", "ping", "{}", Map.of(), 0,
+                DeliveryStatus.PENDING, clock.instant(), null, null);
+        trackingRepo.saveEvent(limited);
+        DeliveryResult rlResult = engine.deliver(limited, "rh-rl");
+        assertFalse(rlResult.shouldAcknowledge());
+        assertEquals("Rate limit exceeded", rlResult.errorMessage());
+        assertEquals(2, claimCalls.get());
+        assertEquals(1, visibilityReschedules.get());
+
+        // Trip circuit open -> visibility rescheduled, zero DB claim
+        circuitBreaker.recordFailure("ep-1");
+        circuitBreaker.recordFailure("ep-1");
+        DeliveryResult cbResult = engine.deliver(limited, "rh-cb");
+        assertFalse(cbResult.shouldAcknowledge());
+        assertTrue(cbResult.errorMessage().contains("Circuit breaker OPEN"));
+        assertEquals(2, claimCalls.get());
+        assertEquals(2, visibilityReschedules.get());
+    }
+
+    @Test
+    void pollAndDeliverFlushesAcksViaAcknowledgeBatch() throws Exception {
+        java.util.List<Integer> batchSizes = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        java.util.concurrent.CountDownLatch acked = new java.util.concurrent.CountDownLatch(3);
+        InMemoryWebhookQueueAdapter batchAckQueue = new InMemoryWebhookQueueAdapter(clock) {
+            @Override
+            public void acknowledgeBatch(java.util.List<String> receiptHandles) {
+                batchSizes.add(receiptHandles.size());
+                super.acknowledgeBatch(receiptHandles);
+                receiptHandles.forEach(h -> acked.countDown());
+            }
+        };
+        repository.saveEndpoint(new WebhookEndpoint(
+                "ep-batch-ack", "tenant-ack", "https://hooks.ack.example.com",
+                "whsec_ack", true, 50, 50, clock.instant()));
+
+        WebhookDeliveryEngine engine = engineBuilder(
+                repository, batchAckQueue, (url, body, headers) -> new HttpResponse(200, "ok", null))
+                .maxAttempts(3).build();
+        for (int i = 0; i < 3; i++) {
+            engine.submit(new WebhookEvent(
+                    "evt-ack-" + i, "ep-batch-ack", "ping", "{}", Map.of(), 0,
+                    DeliveryStatus.PENDING, clock.instant(), null, null));
+        }
+        engine.pollAndDeliver();
+        assertTrue(acked.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        assertFalse(batchSizes.isEmpty());
+        assertEquals(0, batchAckQueue.inFlightCount());
+        engine.close();
+    }
 }
