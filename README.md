@@ -22,41 +22,42 @@ Instead of firing HTTP requests directly from an API handler (and losing events 
   WebhookController       ──► Saves Idempotency Key + Event + Outbox row in one PostgreSQL transaction
          │
          ▼
-  OutboxPublisher         ──► Claims pending rows (FOR UPDATE SKIP LOCKED + lease_token) → sends to SQS
+  OutboxPublisher         ──► Claims batches (FOR UPDATE SKIP LOCKED + lease_token) → SendMessageBatch to SQS
          │
          ▼
-  AWS SQS                 ──► Buffers work with a 30s visibility timeout (deleted only after DB commit)
+  AWS SQS                 ──► Buffers work (30s visibility, multi-page poll, batched deletes, visibility reschedules)
          │
          ▼
-  WebhookDeliveryEngine   ──► Delivers on Virtual Threads (max 32 global / 8 per endpoint)
-                                ├── Checks Circuit Breaker & Redis/local Token Bucket rate limit
-                                ├── Decrypts signing secret (AES-256-GCM) & signs payload (HMAC-SHA256)
-                                └── Sends HTTP POST with connect-time SSRF pinning & wall-clock timeout
+  WebhookDeliveryEngine   ──► Virtual Threads (32 global / adaptive TCP Vegas per-endpoint cap)
+                                ├── Circuit Breaker (SIEVE-bounded) + Lock-Free GCRA (Redis optional batch lease)
+                                ├── Cached AES-256-GCM KeySpec + streaming HMAC-SHA256 signing
+                                └── Apache HttpClient 5 (DNS pinning, HashedTimingWheel deadline, chunked 2xx keep-alive)
 ```
 
 ### Why this matters
 - **No lost events on crashes or SQS outages:** Events commit to PostgreSQL first (`202 Accepted`). If SQS is unreachable, the outbox retries with capped backoff.
-- **No duplicate side effects on retries:** An `Idempotency-Key` with SHA-256 request fingerprinting returns `202` for identical retries and `409 Conflict` if the payload changed.
-- **No stuck workers or stale overwrites:** Every delivery claim uses optimistic `version` fencing, and slow receivers are cut off by a hard wall-clock deadline.
+- **No duplicate side effects on retries:** An `Idempotency-Key` with streaming SHA-256 fingerprinting (single atomic upsert) returns `202` for identical retries and `409 Conflict` if the payload changed.
+- **No stuck workers or stale overwrites:** Every delivery claim uses optimistic `version` fencing, and slow receivers are cut off by an `O(1)` `HashedTimingWheel` wall-clock deadline.
 
 ---
 
 ## Key Features
 
 ### Reliability
-- **Transactional Outbox (`Flyway V1–V5`):** Idempotency keys, events, delivery attempts, and outbox rows commit atomically. Poison outbox rows are isolated and dead-lettered individually without blocking healthy rows in the same batch.
+- **Transactional Outbox (`Flyway V1–V6`):** Idempotency keys, events, delivery attempts, and outbox rows commit atomically, backed by a partial covering index (`WHERE status = 'PENDING'`) and tenant index. Poison outbox rows are isolated individually without blocking healthy rows in the same batch.
+- **Batched Outbox & SQS Pipeline:** `OutboxPublisher` forwards raw JSON directly via `SendMessageBatch`, batches `markSentBatch` updates, and drains up to 10 rounds per tick. `WebhookDeliveryEngine` uses multi-page polling, batched `acknowledgeBatch` deletes, and zero-DB-write SQS `ChangeMessageVisibility` rescheduling when rate-limited or circuit-open.
 - **Deferred Queue Ack & Lease Fencing:** SQS messages are deleted only after a durable outcome is written to PostgreSQL. Expired workers lose by `version` mismatch instead of overwriting newer state.
 - **Smart Retries & DLQ Replay:** Retries `5xx`, `408`, `429`, and network errors using full-jitter exponential backoff. Permanent `4xx` responses and unrecoverable crypto errors go straight to the Dead Letter Queue (DLQ) and can be replayed by tenant or endpoint.
 
 ### Scale & Isolation
-- **Java 21 Virtual Threads:** Bounded concurrency (`32` global in-flight deliveries, `8` max per endpoint) keeps one slow receiver from starving other tenants.
-- **Distributed Rate Limiting:** When Redis is enabled, a Lua-backed token bucket enforces global per-endpoint and per-tenant limits across all engine instances (falling back to an in-memory bucket when Redis is disabled).
-- **Circuit Breakers:** Per-JVM sliding-window circuit breakers (`CLOSED → OPEN → HALF_OPEN`) pause traffic to failing endpoints.
+- **Java 21 Virtual Threads & Adaptive Concurrency:** Bounded concurrency (`32` global) with per-endpoint **TCP Vegas** delay-based concurrency (`2–16`, starting at `8`) and client-side `429` AIMD pacing inside `AdaptiveEndpointController`.
+- **Lock-Free GCRA Rate Limiting:** Uses single-scalar **GCRA** (Generic Cell Rate Algorithm) locally via `AtomicLong` CAS and globally in Redis via an atomic single-key Lua script (with optional local batch token leasing via `webhook.redis.rate-limit-lease-batch-size`).
+- **SIEVE-Bounded Caches & Circuit Breakers:** Endpoint metadata (with lazily cached decrypted `SecretKeySpec`), rate-limit states, and sliding-window circuit breakers (`CLOSED → OPEN → HALF_OPEN`) use a lock-free-hit **SIEVE** cache.
 
 ### Security
-- **Tenant Isolation:** Constant-time `X-Api-Key` checks, server-derived `tenantId`, and strict ownership validation on every endpoint.
-- **Secrets at Rest:** Webhook signing secrets are encrypted with **AES-256-GCM** and never returned by the API.
-- **SSRF Protection:** Blocks loopback, private, link-local, cloud metadata (`169.254.169.254`), and IPv6 transition ranges at DNS resolution time, with HTTP redirects disabled.
+- **Tenant Isolation & `O(1)` Auth:** Random-peppered HMAC-SHA256 `X-Api-Key` index lookup plus constant-time equality verification, server-derived `tenantId`, and strict ownership checks on every endpoint.
+- **Secrets at Rest:** Webhook signing secrets are encrypted with **AES-256-GCM** (reusing thread-local `Cipher` / `Mac` / `MessageDigest`) and never returned by the API.
+- **SSRF Protection:** Blocks loopback, private, link-local, cloud metadata (`169.254.169.254`), and IPv6 transition ranges at DNS resolution time, with HTTP redirects disabled and chunked `2xx` keep-alive reuse guarded by a bounded 150 ms drain abort.
 - **Production Guardrails:** The `prod` profile refuses to start if default API keys, default encryption secrets, or `allow-private-targets` are still enabled.
 
 ---
@@ -164,4 +165,4 @@ src/main/java/com/webhook/engine/
 
 ## Known Limitations
 
-- **Per-JVM Circuit Breaker & DRR Scheduler:** While `RateLimiter` is shared globally via Redis (`webhook.redis.enabled=true`), `CircuitBreaker` and `DeficitRoundRobinScheduler` hold state in local JVM memory per worker instance.
+- **Per-JVM Circuit Breaker, Adaptive Concurrency & DRR Scheduler:** While `RateLimiter` is shared globally via Redis (`webhook.redis.enabled=true`), `CircuitBreaker`, `AdaptiveEndpointController`, and `DeficitRoundRobinScheduler` hold state in local JVM memory per worker instance.

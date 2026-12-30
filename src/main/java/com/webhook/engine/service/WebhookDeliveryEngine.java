@@ -43,14 +43,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 
 public class WebhookDeliveryEngine implements AutoCloseable {
 
@@ -79,8 +77,9 @@ public class WebhookDeliveryEngine implements AutoCloseable {
     private final int maxInFlight;
     private final java.util.concurrent.ConcurrentLinkedQueue<String> pendingAcks =
             new java.util.concurrent.ConcurrentLinkedQueue<>();
-    private final ConcurrentHashMap<String, AtomicInteger> inFlightPerEndpoint =
-            new ConcurrentHashMap<>();
+    private final com.webhook.engine.resilience.AdaptiveEndpointController endpointController =
+            new com.webhook.engine.resilience.AdaptiveEndpointController(
+                    MAX_IN_FLIGHT_PER_ENDPOINT, 2, MAX_IN_FLIGHT_PER_ENDPOINT * 2);
     private final ExecutorService deliveryExecutor =
             Executors.newVirtualThreadPerTaskExecutor();
     private final OutboxPort outbox;
@@ -400,22 +399,9 @@ public class WebhookDeliveryEngine implements AutoCloseable {
             return DeliveryResult.deferred("Not yet due for retry");
         }
 
-        final boolean[] acquiredEndpointSlot = {false};
-        inFlightPerEndpoint.compute(current.endpointId(), (k, existing) -> {
-            int count = existing == null ? 0 : existing.get();
-            if (count >= MAX_IN_FLIGHT_PER_ENDPOINT) {
-                return existing;
-            }
-            acquiredEndpointSlot[0] = true;
-            if (existing == null) {
-                return new AtomicInteger(1);
-            }
-            existing.incrementAndGet();
-            return existing;
-        });
-        if (!acquiredEndpointSlot[0]) {
+        if (!endpointController.tryAcquireSlot(current.endpointId())) {
             log.debug("Endpoint {} reached per-endpoint concurrency limit ({}); deferring event {}",
-                    current.endpointId(), MAX_IN_FLIGHT_PER_ENDPOINT, current.eventId());
+                    current.endpointId(), endpointController.currentConcurrencyLimit(current.endpointId()), current.eventId());
             return DeliveryResult.deferred("Endpoint concurrency limit reached");
         }
         try {
@@ -460,7 +446,8 @@ public class WebhookDeliveryEngine implements AutoCloseable {
 
             boolean probeCompleted = false;
             try {
-                if (!rateLimiter.tryAcquire(endpoint.id(), endpoint.burstCapacity(), endpoint.maxRequestsPerSecond())) {
+                double effectiveRate = endpointController.effectiveRate(endpoint.id(), endpoint.maxRequestsPerSecond());
+                if (!rateLimiter.tryAcquire(endpoint.id(), endpoint.burstCapacity(), effectiveRate)) {
                     rateLimitedCounter.increment();
                     long delayMillis = 1000L + ThreadLocalRandom.current().nextLong(500);
                     Duration delay = Duration.ofMillis(delayMillis);
@@ -528,15 +515,25 @@ public class WebhookDeliveryEngine implements AutoCloseable {
 
                 int nextAttemptNumber = claimed.attemptCount() + 1;
                 boolean success = response.is2xx();
+                int statusCode = response.statusCode();
+                if (success) {
+                    endpointController.recordLatency(endpoint.id(), elapsedNanos, false);
+                    endpointController.recordReceiverSuccess(endpoint.id());
+                } else if (statusCode == 429) {
+                    endpointController.recordLatency(endpoint.id(), elapsedNanos, true);
+                    endpointController.recordReceiver429(endpoint.id());
+                } else if (statusCode == 0 || statusCode == 408 || statusCode >= 500) {
+                    endpointController.recordLatency(endpoint.id(), elapsedNanos, true);
+                }
                 String error = success ? null : (response.errorMessage() != null
                         ? response.errorMessage()
-                        : "HTTP " + response.statusCode());
+                        : "HTTP " + statusCode);
 
                 DeliveryAttempt attempt = new DeliveryAttempt(
                         claimed.eventId(),
                         claimed.replayGeneration(),
                         nextAttemptNumber,
-                        response.statusCode(),
+                        statusCode,
                         success,
                         error,
                         latency,
@@ -553,10 +550,10 @@ public class WebhookDeliveryEngine implements AutoCloseable {
                     circuitBreaker.recordSuccess(endpoint.id());
                     probeCompleted = true;
                     log.debug("Delivered webhook event {} to {} on attempt {}", claimed.eventId(), endpoint.targetUrl(), nextAttemptNumber);
-                    return DeliveryResult.success(response.statusCode());
+                    return DeliveryResult.success(statusCode);
                 }
 
-                if (!isRetryableStatus(response.statusCode())) {
+                if (!isRetryableStatus(statusCode)) {
                     WebhookEvent dead = claimed.withDeadLetter(nextAttemptNumber, "Permanent failure: " + error);
                     if (!transitionWithOutbox(claimed, dead, attempt, OutboxPort.Destination.DLQ, 0)) {
                         log.warn("Stale delivery lease for event {} (version {}); skipping permanent failure transition", claimed.eventId(), claimed.version());
@@ -564,11 +561,11 @@ public class WebhookDeliveryEngine implements AutoCloseable {
                     }
                     failureCounter.increment();
                     dlqCounter.increment();
-                    log.warn("Permanent HTTP {} for event {}; moved directly to DLQ", response.statusCode(), claimed.eventId());
-                    return DeliveryResult.deadLettered(response.statusCode(), error);
+                    log.warn("Permanent HTTP {} for event {}; moved directly to DLQ", statusCode, claimed.eventId());
+                    return DeliveryResult.deadLettered(statusCode, error);
                 }
 
-                DeliveryResult retryResult = scheduleRetryOrDeadLetter(claimed, response.statusCode(), error, true, attempt, null);
+                DeliveryResult retryResult = scheduleRetryOrDeadLetter(claimed, statusCode, error, true, attempt, null);
                 if (!retryResult.leaseExpired()) {
                     failureCounter.increment();
                     circuitBreaker.recordFailure(endpoint.id());
@@ -581,8 +578,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
                 }
             }
         } finally {
-            inFlightPerEndpoint.computeIfPresent(current.endpointId(),
-                    (k, count) -> count.decrementAndGet() <= 0 ? null : count);
+            endpointController.releaseSlot(current.endpointId());
         }
     }
 
