@@ -3,7 +3,9 @@ package com.webhook.engine.config;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.webhook.engine.adapter.http.JavaHttpWebhookClientAdapter;
 import com.webhook.engine.adapter.postgres.PostgresWebhookRepositoryAdapter;
+import com.webhook.engine.adapter.redis.RedisEndpointCacheInvalidator;
 import com.webhook.engine.adapter.sqs.SqsWebhookQueueAdapter;
+import com.webhook.engine.port.EndpointCacheInvalidatorPort;
 import com.webhook.engine.port.IdempotencyStorePort;
 import com.webhook.engine.port.OutboxPort;
 import com.webhook.engine.port.WebhookHttpClientPort;
@@ -30,7 +32,10 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
 import org.springframework.core.env.Profiles;
+import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.listener.ChannelTopic;
+import org.springframework.data.redis.listener.RedisMessageListenerContainer;
 import org.springframework.jdbc.core.JdbcTemplate;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
@@ -244,5 +249,30 @@ public class EngineConfig {
                 .maxEventAge(Duration.ofHours(e.getMaxEventAgeHours()))
                 .clock(clock)
                 .build();
+    }
+
+    @Bean
+    @ConditionalOnProperty(prefix = "webhook.redis", name = "enabled", havingValue = "true")
+    public EndpointCacheInvalidatorPort redisEndpointCacheInvalidator(StringRedisTemplate redisTemplate) {
+        return new RedisEndpointCacheInvalidator(redisTemplate);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(EndpointCacheInvalidatorPort.class)
+    public EndpointCacheInvalidatorPort noopEndpointCacheInvalidator() {
+        return endpointId -> {};
+    }
+
+    @Bean
+    @ConditionalOnProperty(prefix = "webhook.redis", name = "enabled", havingValue = "true")
+    public RedisMessageListenerContainer endpointCacheInvalidationListenerContainer(
+            RedisConnectionFactory connectionFactory,
+            WebhookDeliveryEngine deliveryEngine) {
+        RedisMessageListenerContainer container = new RedisMessageListenerContainer();
+        container.setConnectionFactory(connectionFactory);
+        container.addMessageListener(
+                RedisEndpointCacheInvalidator.listenerFor(deliveryEngine::invalidateEndpointCache),
+                ChannelTopic.of(RedisEndpointCacheInvalidator.INVALIDATION_CHANNEL));
+        return container;
     }
 }

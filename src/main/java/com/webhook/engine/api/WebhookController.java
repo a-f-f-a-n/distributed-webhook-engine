@@ -11,6 +11,7 @@ import com.webhook.engine.domain.DeliveryAttempt;
 import com.webhook.engine.domain.DeliveryStatus;
 import com.webhook.engine.domain.WebhookEndpoint;
 import com.webhook.engine.domain.WebhookEvent;
+import com.webhook.engine.port.EndpointCacheInvalidatorPort;
 import com.webhook.engine.port.OutboxPort;
 import com.webhook.engine.port.WebhookRepositoryPort;
 import com.webhook.engine.security.ApiKeyAuthFilter;
@@ -60,6 +61,7 @@ public class WebhookController {
     private final OutboxPort outbox;
     private final Clock clock;
     private final ObjectMapper objectMapper;
+    private final EndpointCacheInvalidatorPort cacheInvalidator;
 
     public WebhookController(
             WebhookRepositoryPort repository,
@@ -68,7 +70,8 @@ public class WebhookController {
             SecretEncryptor secretEncryptor,
             OutboxPort outbox,
             Clock clock,
-            ObjectMapper objectMapper) {
+            ObjectMapper objectMapper,
+            EndpointCacheInvalidatorPort cacheInvalidator) {
         this.repository = Objects.requireNonNull(repository);
         this.deliveryEngine = Objects.requireNonNull(deliveryEngine);
         this.urlValidator = Objects.requireNonNull(urlValidator);
@@ -76,6 +79,7 @@ public class WebhookController {
         this.outbox = Objects.requireNonNull(outbox);
         this.clock = Objects.requireNonNull(clock);
         this.objectMapper = Objects.requireNonNull(objectMapper);
+        this.cacheInvalidator = Objects.requireNonNull(cacheInvalidator);
     }
 
     @PostMapping("/endpoints")
@@ -127,6 +131,7 @@ public class WebhookController {
         );
         repository.saveEndpoint(updated);
         deliveryEngine.invalidateEndpointCache(endpointId);
+        cacheInvalidator.publishInvalidation(endpointId);
         return ResponseEntity.ok(EndpointResponse.from(updated));
     }
 
