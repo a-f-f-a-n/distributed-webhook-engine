@@ -33,6 +33,7 @@ public class ApiKeyAuthFilter extends OncePerRequestFilter {
 
     private static final String HMAC_SHA256 = "HmacSHA256";
     private static final HexFormat HEX = HexFormat.of();
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final ThreadLocal<Mac> THREAD_LOCAL_MAC = ThreadLocal.withInitial(() -> {
         try {
             return Mac.getInstance(HMAC_SHA256);
@@ -63,7 +64,7 @@ public class ApiKeyAuthFilter extends OncePerRequestFilter {
             throw new IllegalArgumentException("apiBurstCapacity must be > 0");
         }
         byte[] pepper = new byte[32];
-        new SecureRandom().nextBytes(pepper);
+        SECURE_RANDOM.nextBytes(pepper);
         this.pepperKey = new SecretKeySpec(pepper, HMAC_SHA256);
         Map<String, KeyEntry> index = new HashMap<>(Math.max(16, apiKeysToTenants.size() * 2));
         for (Map.Entry<String, String> e : apiKeysToTenants.entrySet()) {
