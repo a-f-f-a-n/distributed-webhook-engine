@@ -3,6 +3,7 @@ package com.webhook.engine.resilience;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
@@ -114,7 +115,7 @@ public final class SieveCache<K, V> {
         return map.size();
     }
 
-    public void forEachValue(java.util.function.Consumer<V> action) {
+    public void forEachValue(Consumer<V> action) {
         Objects.requireNonNull(action, "action must not be null");
         for (Node<K, V> node : map.values()) {
             action.accept(node.value);

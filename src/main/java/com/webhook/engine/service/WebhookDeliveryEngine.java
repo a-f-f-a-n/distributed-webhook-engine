@@ -13,6 +13,7 @@ import com.webhook.engine.port.WebhookHttpClientPort.HttpResponse;
 import com.webhook.engine.port.WebhookQueuePort;
 import com.webhook.engine.port.WebhookQueuePort.QueueMessage;
 import com.webhook.engine.port.WebhookRepositoryPort;
+import com.webhook.engine.resilience.AdaptiveEndpointController;
 import com.webhook.engine.resilience.CircuitBreaker;
 import com.webhook.engine.resilience.DeficitRoundRobinScheduler;
 import com.webhook.engine.resilience.ExponentialBackoffJitter;
@@ -37,20 +38,27 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
 
 public class WebhookDeliveryEngine implements AutoCloseable {
 
@@ -77,19 +85,14 @@ public class WebhookDeliveryEngine implements AutoCloseable {
     private final IdempotencyStorePort idempotencyStore;
     private final Semaphore inFlightSemaphore;
     private final int maxInFlight;
-    private final java.util.concurrent.ConcurrentLinkedQueue<String> pendingAcks =
-            new java.util.concurrent.ConcurrentLinkedQueue<>();
-    private final java.util.concurrent.ConcurrentLinkedQueue<WebhookQueuePort.VisibilityChange> pendingVisibilityChanges =
-            new java.util.concurrent.ConcurrentLinkedQueue<>();
-    private final java.util.concurrent.locks.ReentrantLock dispatchBufferLock =
-            new java.util.concurrent.locks.ReentrantLock();
-    private final java.util.concurrent.locks.Condition slotReleasedCondition =
-            dispatchBufferLock.newCondition();
-    private final java.util.LinkedHashMap<String, java.util.Deque<BufferedMessage>> localOverflowByEndpoint =
-            new java.util.LinkedHashMap<>();
-    private final java.util.concurrent.atomic.AtomicInteger bufferedCount =
-            new java.util.concurrent.atomic.AtomicInteger(0);
-    private final com.webhook.engine.resilience.AdaptiveEndpointController endpointController;
+    private final ConcurrentLinkedQueue<String> pendingAcks = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<WebhookQueuePort.VisibilityChange> pendingVisibilityChanges =
+            new ConcurrentLinkedQueue<>();
+    private final ReentrantLock dispatchBufferLock = new ReentrantLock();
+    private final Condition slotReleasedCondition = dispatchBufferLock.newCondition();
+    private final LinkedHashMap<String, Deque<BufferedMessage>> localOverflowByEndpoint = new LinkedHashMap<>();
+    private final AtomicInteger bufferedCount = new AtomicInteger(0);
+    private final AdaptiveEndpointController endpointController;
     private final ExecutorService deliveryExecutor =
             Executors.newVirtualThreadPerTaskExecutor();
     private final OutboxPort outbox;
@@ -201,7 +204,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         MeterRegistry registry = b.meterRegistry != null ? b.meterRegistry : new SimpleMeterRegistry();
         this.endpointController = b.endpointController != null
                 ? b.endpointController
-                : new com.webhook.engine.resilience.AdaptiveEndpointController(
+                : new AdaptiveEndpointController(
                         MAX_IN_FLIGHT_PER_ENDPOINT, 2, MAX_IN_FLIGHT_PER_ENDPOINT * 2, registry);
         this.successCounter = registry.counter("webhook.delivery.success");
         this.failureCounter = registry.counter("webhook.delivery.failure");
@@ -243,7 +246,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
                 sem -> this.maxInFlight - sem.availablePermits())
                 .register(registry);
         Gauge.builder("webhook.delivery.buffer.size", this.bufferedCount,
-                java.util.concurrent.atomic.AtomicInteger::get)
+                AtomicInteger::get)
                 .register(registry);
     }
 
@@ -267,7 +270,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         private OutboxPort outbox;
         private SecretEncryptor secretEncryptor;
         private MeterRegistry meterRegistry;
-        private com.webhook.engine.resilience.AdaptiveEndpointController endpointController;
+        private AdaptiveEndpointController endpointController;
         private int maxAttempts = 5;
         private int maxInFlightDeliveries = DEFAULT_MAX_IN_FLIGHT;
         private Duration deliveryLeaseDuration = DEFAULT_DELIVERY_LEASE;
@@ -292,7 +295,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         public Builder outbox(OutboxPort outbox) { this.outbox = outbox; return this; }
         public Builder secretEncryptor(SecretEncryptor secretEncryptor) { this.secretEncryptor = secretEncryptor; return this; }
         public Builder meterRegistry(MeterRegistry meterRegistry) { this.meterRegistry = meterRegistry; return this; }
-        public Builder endpointController(com.webhook.engine.resilience.AdaptiveEndpointController endpointController) {
+        public Builder endpointController(AdaptiveEndpointController endpointController) {
             this.endpointController = endpointController;
             return this;
         }
@@ -532,8 +535,8 @@ public class WebhookDeliveryEngine implements AutoCloseable {
             if (bufferedCount.get() >= maxTotalBuffered) {
                 return false;
             }
-            java.util.Deque<BufferedMessage> deque =
-                    localOverflowByEndpoint.computeIfAbsent(endpointId, k -> new java.util.ArrayDeque<>());
+            Deque<BufferedMessage> deque =
+                    localOverflowByEndpoint.computeIfAbsent(endpointId, k -> new ArrayDeque<>());
             if (deque.size() >= perEndpointCap) {
                 return false;
             }
@@ -552,7 +555,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         try {
             var iter = localOverflowByEndpoint.entrySet().iterator();
             while (iter.hasNext()) {
-                java.util.Deque<BufferedMessage> deque = iter.next().getValue();
+                Deque<BufferedMessage> deque = iter.next().getValue();
                 while (!deque.isEmpty() && nowMs - deque.peekFirst().receivedAtMillis() >= MAX_BUFFER_DWELL_MS) {
                     BufferedMessage bm = deque.pollFirst();
                     bufferedCount.decrementAndGet();
@@ -588,7 +591,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
                 int dispatchedInPass = 0;
                 List<String> keys = new ArrayList<>(localOverflowByEndpoint.keySet());
                 for (String endpointId : keys) {
-                    java.util.Deque<BufferedMessage> deque = localOverflowByEndpoint.get(endpointId);
+                    Deque<BufferedMessage> deque = localOverflowByEndpoint.get(endpointId);
                     if (deque == null || deque.isEmpty()) {
                         localOverflowByEndpoint.remove(endpointId);
                         continue;
@@ -713,7 +716,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
 
     void flushPendingAcks() {
         while (true) {
-            java.util.ArrayList<String> chunk = new java.util.ArrayList<>(ACK_BATCH_SIZE);
+            ArrayList<String> chunk = new ArrayList<>(ACK_BATCH_SIZE);
             while (chunk.size() < ACK_BATCH_SIZE) {
                 String handle = pendingAcks.poll();
                 if (handle == null) {
@@ -807,7 +810,7 @@ public class WebhookDeliveryEngine implements AutoCloseable {
         List<QueueMessage> remaining = new ArrayList<>();
         dispatchBufferLock.lock();
         try {
-            for (java.util.Deque<BufferedMessage> deque : localOverflowByEndpoint.values()) {
+            for (Deque<BufferedMessage> deque : localOverflowByEndpoint.values()) {
                 while (!deque.isEmpty()) {
                     remaining.add(deque.pollFirst().message());
                     bufferedCount.decrementAndGet();
